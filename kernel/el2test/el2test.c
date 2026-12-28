@@ -294,7 +294,9 @@ static void phase2_assign_negative(void)
 
 static int __init el2test_init(void)
 {
-	EL2T("module load start (kernel %s)", UTS_RELEASE);
+	EL2T("module load start (linux %u.%u.%u)",
+	     (LINUX_VERSION_CODE >> 16) & 0xff, (LINUX_VERSION_CODE >> 8) & 0xff,
+	     LINUX_VERSION_CODE & 0xff);
 	state_init();
 	phase1_smoke();
 	phase2_assign_negative();
