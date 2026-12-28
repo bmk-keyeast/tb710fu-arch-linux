@@ -396,7 +396,7 @@ static void phaseL_hvc_basic(void)
 		return;
 
 	if (want(1)) { TEST_BEGIN(1); hvc_0x6000(&c, 0,0,0,0,0,0,0,0); dump("hvc 6000 identify zero", &c); TEST_END(1); }
-	if (want(2)) { TEST_BEGIN(2); hvc_0x6000(&c, 1,2,3,4,5,6,7); dump("hvc 6000 identify args 1..7", &c); TEST_END(1); }
+	if (want(2)) { TEST_BEGIN(2); hvc_0x6000(&c, 1,2,3,4,5,6,7,8); dump("hvc 6000 identify args 1..7", &c); TEST_END(1); }
 	if (want(3)) { TEST_BEGIN(3); hvc_0x603b(&c, 0,0,0,0,0,0,0,0); dump("hvc 603b yield 0,0", &c); TEST_END(1); }
 	if (want(4)) { TEST_BEGIN(4); hvc_0x603b(&c, 1,0,0,0,0,0,0,0); dump("hvc 603b yield 1,0", &c); TEST_END(1); }
 	if (want(5)) { TEST_BEGIN(5); hvc_0x603b(&c, 1,1,0,0,0,0,0,0); dump("hvc 603b yield 1,1", &c); TEST_END(1); }
