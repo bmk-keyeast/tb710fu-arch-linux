@@ -22,11 +22,11 @@
  * test_id=0 (default): run all tests in one module load (original behaviour).
  * test_id=1..96      : run only that test; module init returns -EAGAIN at the end so the
  *                      module is auto-unloaded and the initramfs can insmod the next id.
- *                      This lets the initramfs keep a per-test scoreboard on durable
- *                      block storage before every insmod.
- *                      (set K: 1..24 original, 25..52 HVC probes/sweeps, 53..68 assign
- *                       negative, 69..80 extra HVC probes, 81..89 unused, 90..105 assign
- *                       positive/edge probes.)
+ *                      (set L: 1..10 HVC basic, 11..44 assign src/dst matrix,
+ *                       45..61 SG shapes, 62..71 sequences/overlap, 72..91 HVC extra+sweeps,
+ *                       92..96 length limits + SMC misc.  Focus: qhee_hyp_assign
+ *                       prevalidation state-4 accepts (src has allowed VMID && dst has HLOS 3);
+ *                       src kept = 3 in set K so every assign was rejected at 0x80048e60.)
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -314,299 +314,9 @@ static void dump(const char *what, struct xregs *c)
                             EL2T("T%02d %s", g_id, (ok) ? "PASS" : "UNEXPECTED"); \
                             dsb(sy); } while (0)
 
-static void phase1_smoke(void)
-{
-	struct xregs c;
+/* ============================ set L tests ======================================= */
 
-	if (test_id == 0) EL2T("--- phase1 HVC smoke ---");
-
-	if (want(1)) {
-		TEST_BEGIN(1);
-		hvc_0x6000(&c, 0, 0, 0, 0, 0, 0, 0, 0);
-		dump("hvc 0x6000 identify", &c);
-		/* API version 1 in low 14 bits, bit15 = 64-bit */
-		TEST_END((c.x[0] & 0x3fff) == 1 && (c.x[0] & 0x8000));
-	}
-	if (want(2)) { TEST_BEGIN(2); hvc_0x6008(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6008 unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
-	if (want(3)) { TEST_BEGIN(3); hvc_0x6016(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6016 unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
-	if (want(4)) { TEST_BEGIN(4); hvc_0x601e(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x601e unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
-	if (want(5)) { TEST_BEGIN(5); hvc_0x6033(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6033 unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
-	if (want(6)) { TEST_BEGIN(6); hvc_0x6035(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6035 unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
-	if (want(7)) { TEST_BEGIN(7); hvc_0x605e(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x605e unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
-	if (want(8)) { TEST_BEGIN(8); hvc_0x605f(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x605f unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
-	if (want(9)) {
-		TEST_BEGIN(9);
-		hvc_0x6069(&c, 0,0,0,0,0,0,0,0);
-		dump("hvc 0x6069 out-of-range", &c);
-		TEST_END(c.x[0] == ~0ULL);
-	}
-
-	if (test_id == 0) EL2T("--- phase1 SMC smoke ---");
-
-	if (want(10)) {
-		TEST_BEGIN(10);
-		do_smc(&c, 0x0200ffff, 0,0,0,0,0,0,0);
-		dump("smc 0x0200ffff unregistered", &c);
-		TEST_END(c.x[0] != 0);           /* any EL2 error code (not OK=0) */
-	}
-	if (want(11)) {
-		TEST_BEGIN(11);
-		do_smc(&c, 0x02000403, 0,0,0,0,0,0,0);
-		dump("smc 0x02000403", &c);
-		TEST_END(1);                     /* informational */
-	}
-	if (want(12)) {
-		TEST_BEGIN(12);
-		do_smc(&c, 0x02000601, 0,0,0,0,0,0,0);
-		dump("smc 0x02000601", &c);
-		TEST_END(1);
-	}
-	if (want(13)) {
-		TEST_BEGIN(13);
-		do_smc(&c, 0x02000c16, 0,0,0,0,0,0,0);
-		dump("smc 0x02000c16 all-null", &c);
-		TEST_END(c.x[0] != 0);
-	}
-}
-
-/*
- * Phase 2-A: SMC 0x02000c16 (QCOM_SCM_MP_ASSIGN) negative vectors.
- * One zeroed page:
- *   +0x000 mem_to_map[0] = {u64 addr; u64 size}
- *   +0x100 src vmids (u32[])
- *   +0x200 dst perm entry (24 bytes: vmid, perm, ctx, ctx_size, unused)
- * Mapping: handler x0..x5 = SMCCC x1..x6, SMCCC x7 must be 0.
- */
-static void assign_neg_call(struct xregs *c, u64 sg_pa, u64 sg_len,
-                            u64 src_pa, u64 src_len, u64 dst_pa, u64 dst_len,
-                            u64 x7)
-{
-	do_smc(c, 0x02000c16, sg_pa, sg_len, src_pa, src_len, dst_pa, dst_len, x7);
-}
-
-static void phase2_assign_negative(void)
-{
-	struct page *pg;
-	u8 *va;
-	u64 pa, sg, src, dst;
-	struct xregs c;
-
-	if (test_id && (test_id < 14 || test_id > 24))
-		return;
-
-	pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
-	if (!pg) { EL2T("alloc_page failed"); return; }
-	va = page_address(pg);
-	pa = virt_to_phys(va);
-	sg = pa + 0x000; src = pa + 0x100; dst = pa + 0x200;
-
-	*(u64 *)(va + 0x000) = (u64)pa;
-	*(u64 *)(va + 0x008) = 0x1000;
-	*(u32 *)(va + 0x100) = 3;
-	*(u32 *)(va + 0x200) = 3;
-	*(u32 *)(va + 0x204) = 7;
-
-	if (test_id == 0) EL2T("--- phase2-A MP_ASSIGN negative ---");
-
-	if (want(14)) { TEST_BEGIN(14); assign_neg_call(&c, 0, 16, src, 4, dst, 24, 0);   dump("assign sg=NULL", &c);         TEST_END(c.x[0] != 0); }
-	if (want(15)) { TEST_BEGIN(15); assign_neg_call(&c, sg, 17, src, 4, dst, 24, 0);  dump("assign sg_len=17", &c);       TEST_END(c.x[0] != 0); }
-	if (want(16)) { TEST_BEGIN(16); assign_neg_call(&c, sg, 0x210, src, 4, dst, 24, 0); dump("assign sg_len=0x210", &c);  TEST_END(c.x[0] != 0); }
-
-	if (want(17)) {
-		*(u64 *)(va + 0x000) = (u64)(pa | 0x80);
-		TEST_BEGIN(17); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign sg unaligned", &c);    TEST_END(c.x[0] != 0);
-		*(u64 *)(va + 0x000) = (u64)pa;
-	}
-
-	if (want(18)) {
-		*(u64 *)(va + 0x008) = 0x1001;
-		TEST_BEGIN(18); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign sg_size unaligned", &c); TEST_END(c.x[0] != 0);
-		*(u64 *)(va + 0x008) = 0x1000;
-	}
-
-	if (want(19)) { TEST_BEGIN(19); assign_neg_call(&c, sg, 16, src, 5, dst, 24, 0);  dump("assign src_len=5", &c);       TEST_END(c.x[0] != 0); }
-	if (want(20)) { TEST_BEGIN(20); assign_neg_call(&c, sg, 16, src, 4, dst, 25, 0);  dump("assign dst_len=25", &c);      TEST_END(c.x[0] != 0); }
-
-	if (want(21)) {
-		*(u32 *)(va + 0x100) = 0x3e;
-		TEST_BEGIN(21); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign src vmid=0x3e", &c);   TEST_END(c.x[0] != 0);
-	}
-
-	if (want(22)) {
-		*(u32 *)(va + 0x100) = 0x2d;
-		*(u32 *)(va + 0x200) = 0x31;
-		TEST_BEGIN(22); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign src=0x2d dst=0x31", &c); TEST_END(c.x[0] != 0);
-	}
-
-	if (want(23)) {
-		*(u32 *)(va + 0x100) = 3;
-		*(u32 *)(va + 0x200) = 3;
-		TEST_BEGIN(23); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign src=3 dst=3", &c);     TEST_END(c.x[0] != 0);
-	}
-
-	if (want(24)) {
-		*(u32 *)(va + 0x100) = 3;
-		*(u32 *)(va + 0x200) = 3;
-		TEST_BEGIN(24); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 1);  dump("assign x7=1", &c);             TEST_END(c.x[0] != 0);
-	}
-
-	__free_page(pg);
-	if (test_id == 0) EL2T("--- phase2-A done ---");
-}
-
-/* ---- extra framebuffer helper for sweep progress (id blocks only) ---------------- */
-static void fb_progress(int id)
-{
-	int i;
-
-	if (!fb_base)
-		return;
-	for (i = 0; i < 8; i++)
-		fb_fill(i * 128, FB_Y_OFF + 16, 128, 64,
-			(id & (1 << i)) ? C_WHITE : C_BLACK);
-	wmb();
-	dsb(sy);
-}
-
-/* ---- phase 3: targeted HVC handler / channel probes (25..50) --------------------- */
-#define HVC_T(id, fn, a0, a1, a2, a3, what) do { \
-	TEST_BEGIN(id); \
-	fn(&c, (u64)(a0), (u64)(a1), (u64)(a2), (u64)(a3), 0, 0, 0, 0); \
-	dump(what, &c); \
-	TEST_END(1); \
-} while (0)
-
-static void phase3_hvc_targeted(void)
-{
-	struct xregs c;
-
-	if (test_id && (test_id < 25 || test_id > 50))
-		return;
-
-	if (want(25)) {
-		TEST_BEGIN(25);
-		hvc_0x6037(&c, 0, 0, 0, 0, 0, 0, 0, 0);
-		dump("hvc 0x6037 recv zero", &c);
-		TEST_END(1);
-	}
-	if (want(26)) {
-		TEST_BEGIN(26);
-		hvc_0x6036(&c, 0, 0, 0, 0, 0, 0, 0, 0);
-		dump("hvc 0x6036 send zero", &c);
-		TEST_END(1);
-	}
-	if (want(27)) {
-		u64 base, cap, n_diff = 0, shown = 0;
-
-		TEST_BEGIN(27);
-		hvc_0x6036(&c, 0, 0, 0, 0, 0, 0, 0, 0);
-		base = c.x[0];
-		EL2T("T27 chan scan base cap=0 x0=%llx x1=%llx", c.x[0], c.x[1]);
-		for (cap = 1; cap < 1024; cap++) {
-			fb_progress((int)(cap & 0xff));
-			hvc_0x6036(&c, cap, 0, 0, 0, 0, 0, 0, 0);
-			if (c.x[0] != base || c.x[1] != 0) {
-				n_diff++;
-				if (shown < 16) {
-					EL2T("T27 chan scan cap=%llx x0=%llx x1=%llx x2=%llx",
-					     cap, c.x[0], c.x[1], c.x[2]);
-					shown++;
-				}
-			}
-		}
-		EL2T("T27 chan scan done diff=%llu", n_diff);
-		TEST_END(1);
-	}
-	if (want(28)) { HVC_T(28, hvc_0x6036, 0, 0x1000, 0x100, 0, "hvc 0x6036 cap0 page len"); }
-	if (want(29)) { HVC_T(29, hvc_0x6036, 0, 0x1000, 0x100, 1, "hvc 0x6036 cap0 page len flag1"); }
-	if (want(30)) { HVC_T(30, hvc_0x6037, 0, 0x1000, 0x100, 0, "hvc 0x6037 cap0 page len"); }
-	if (want(31)) { HVC_T(31, hvc_0x603f, 0, 0, 0, 0, "hvc 0x603f trace flags 0,0"); }
-	if (want(32)) { HVC_T(32, hvc_0x603f, 1, 1, 0, 0, "hvc 0x603f trace flags 1,1"); }
-	if (want(33)) { HVC_T(33, hvc_0x605a, 0, 0, 0, 0, "hvc 0x605a addrspace_lookup zero"); }
-	if (want(34)) { HVC_T(34, hvc_0x605b, 0, 0, 0, 0, "hvc 0x605b info_area zero"); }
-	if (want(35)) { HVC_T(35, hvc_0x6061, 0, 0, 0, 0, "hvc 0x6061 memextent_donate zero"); }
-	if (want(36)) { HVC_T(36, hvc_0x6030, 0, 0, 0, 0, "hvc 0x6030 memextent_modify zero"); }
-	if (want(37)) { HVC_T(37, hvc_0x6031, 0, 0, 0, 0, "hvc 0x6031 memextent_configure zero"); }
-	if (want(38)) { HVC_T(38, hvc_0x6064, 0, 0, 0, 0, "hvc 0x6064 vcpu_reg_write zero"); }
-	if (want(39)) { HVC_T(39, hvc_0x6057, 0, 0, 0, 0, "hvc 0x6057 prng_get_entropy"); }
-	if (want(40)) { HVC_T(40, hvc_0x600c, 0, 0, 0, 0, "hvc 0x600c object_activate zero"); }
-	if (want(41)) { HVC_T(41, hvc_0x601b, 0, 0, 0, 0, "hvc 0x601b msgqueue_send zero"); }
-	if (want(42)) { HVC_T(42, hvc_0x6065, 0, 0, 0, 0, "hvc 0x6065 vcpu_run zero"); }
-	if (want(43)) { HVC_T(43, hvc_0x6068, 0, 0, 0, 0, "hvc 0x6068 vcpu_run_check zero"); }
-	if (want(44)) { HVC_T(44, hvc_0x6021, 0, 0, 0, 0, "hvc 0x6021 msgqueue_configure zero"); }
-	if (want(45)) { HVC_T(45, hvc_0x6012, 0, 0, 0, 0, "hvc 0x6012 doorbell_send zero"); }
-	if (want(46)) { HVC_T(46, hvc_0x6003, 0, 0, 0, 0, "hvc 0x6003 create_addrspace zero"); }
-	if (want(47)) { HVC_T(47, hvc_0x6004, 0, 0, 0, 0, "hvc 0x6004 create_memextent zero"); }
-	if (want(48)) { HVC_T(48, hvc_0x6048, 0, 0, 0, 0, "hvc 0x6048 create_virtio_mmio zero"); }
-	if (want(49)) { HVC_T(49, hvc_0x6049, 0, 0, 0, 0, "hvc 0x6049 virtio_mmio_configure zero"); }
-	if (want(50)) { HVC_T(50, hvc_0x6067, 0, 0, 0, 0, "hvc 0x6067 vgic_mpidr zero"); }
-}
-
-/* ---- phase 4: all-handler HVC sweep (51) + all-id SMC sweep (52) ------------------ */
-struct hvc_ent {
-	unsigned int idx;
-	void (*fn)(struct xregs *, u64, u64, u64, u64, u64, u64, u64, u64);
-};
-#define HE(i) { 0x##i, hvc_0x##i }
-
-static const struct hvc_ent hvc_sweep_tab[] = {
-	HE(6000), HE(6001), HE(6002), HE(6003), HE(6004), HE(6005), HE(6006), HE(6007), HE(6009), HE(600a),
-	HE(600b), HE(600c), HE(600d), HE(600e), HE(600f), HE(6010), HE(6011), HE(6012), HE(6013), HE(6014),
-	HE(6015), HE(6017), HE(6018), HE(6019), HE(601a), HE(601b), HE(601c), HE(601d), HE(601f), HE(6020),
-	HE(6021), HE(6022), HE(6023), HE(6024), HE(6025), HE(6026), HE(6027), HE(6028), HE(6029), HE(602a),
-	HE(602b), HE(602c), HE(602d), HE(602e), HE(602f), HE(6030), HE(6031), HE(6032), HE(6034), HE(6036),
-	HE(6037), HE(6038), HE(6039), HE(603a), HE(603b), HE(603c), HE(603d), HE(603e), HE(603f), HE(6040),
-	HE(6041), HE(6042), HE(6043), HE(6044), HE(6045), HE(6046), HE(6047), HE(6048), HE(6049), HE(604a),
-	HE(604b), HE(604c), HE(604d), HE(604e), HE(604f), HE(6050), HE(6051), HE(6052), HE(6053), HE(6054),
-	HE(6055), HE(6056), HE(6057), HE(6058), HE(6059), HE(605a), HE(605b), HE(605c), HE(605d), HE(6060),
-	HE(6061), HE(6062), HE(6063), HE(6064), HE(6065), HE(6066), HE(6067), HE(6068),
-};
-
-static const u64 smc_sweep_ids[] = {
-	0x02000403, 0x02000601, 0x32000105, 0x32000106, 0x02000c1f, 0x02000c17,
-	0x02000c0f, 0x02000c19, 0x02000a02, 0x02001504, 0x0200090b, 0x02000c26,
-	0x02001507, 0x02001506, 0x02000c18, 0x02000c08, 0x02002201, 0x02000c16,
-	0x02000c1a, 0x02000c1e, 0x02000c1c, 0x02000c1d, 0x02001901, 0x02001902,
-	0x02001904, 0x02001906, 0x02001907, 0x02001903, 0x02001909, 0x02001905,
-	0x02000201, 0x02000205, 0x02000202, 0x02000206, 0x02000207, 0x02000208,
-	0x0200010a, 0x0200021c, 0x02001801, 0x02001802, 0x02001803, 0x02001805,
-	0x02001806, 0x02001807, 0x02001808, 0x02001809,
-};
-
-static void phase4_sweeps(void)
-{
-	struct xregs c;
-	unsigned int i;
-
-	if (test_id && (test_id < 51 || test_id > 52))
-		return;
-
-	if (want(51)) {
-		TEST_BEGIN(51);
-		for (i = 0; i < ARRAY_SIZE(hvc_sweep_tab); i++) {
-			fb_progress(0x80 | (hvc_sweep_tab[i].idx & 0x7f));
-			hvc_sweep_tab[i].fn(&c, 0, 0, 0, 0, 0, 0, 0, 0);
-			EL2T("T51 hvc 0x%02x -> x0=%llx x1=%llx x2=%llx x3=%llx",
-			     hvc_sweep_tab[i].idx, c.x[0], c.x[1], c.x[2], c.x[3]);
-		}
-		dump("hvc zero sweep done", &c);
-		TEST_END(1);
-	}
-
-	if (want(52)) {
-		TEST_BEGIN(52);
-		for (i = 0; i < ARRAY_SIZE(smc_sweep_ids); i++) {
-			fb_progress(0x80 | (i & 0x7f));
-			do_smc(&c, smc_sweep_ids[i], 0, 0, 0, 0, 0, 0, 0);
-			EL2T("T52 smc 0x%08llx -> x0=%llx x1=%llx x2=%llx x3=%llx",
-			     (unsigned long long)smc_sweep_ids[i], c.x[0], c.x[1], c.x[2], c.x[3]);
-		}
-		dump("smc zero sweep done", &c);
-		TEST_END(1);
-	}
-}
-
-/* ---- phase 5: qhee_hyp_assign negative / prevalidation edge cases (53..68) ------- */
+/* ---- assign harness --------------------------------------------------------------- */
 struct assign_fx {
 	struct page *pg_sg, *pg_src, *pg_dst, *pg_mem;
 	u8 *sg, *src, *dst;
@@ -632,15 +342,15 @@ static int assign_setup(struct assign_fx *f)
 	return 0;
 }
 
-static void assign_default(struct assign_fx *f)
+static void assign_reset(struct assign_fx *f)
 {
 	memset(f->sg, 0, PAGE_SIZE);
 	memset(f->src, 0, PAGE_SIZE);
 	memset(f->dst, 0, PAGE_SIZE);
 	*(u64 *)(f->sg + 0) = f->mempa;
 	*(u64 *)(f->sg + 8) = 0x1000;
-	*(u32 *)(f->src + 0) = 3;
-	*(u32 *)(f->dst + 0) = 0x2d;
+	*(u32 *)(f->src + 0) = 0x2d;
+	*(u32 *)(f->dst + 0) = 3;
 	*(u32 *)(f->dst + 4) = 7;
 }
 
@@ -650,285 +360,323 @@ static void assign_call(struct xregs *c, u64 sg_pa, u64 sg_len, u64 src_pa,
 	do_smc(c, 0x02000c16, sg_pa, sg_len, src_pa, src_len, dst_pa, dst_len, 0);
 }
 
-static void phase5_assign_negative(void)
-{
-	struct xregs c;
-	struct assign_fx f;
-
-	if (test_id && (test_id < 53 || test_id > 68))
-		return;
-
-	if (assign_setup(&f)) {
-		EL2T("assign_setup failed");
-		return;
-	}
-
-	if (want(53)) {
-		assign_default(&f);
-		TEST_BEGIN(53);
-		assign_call(&c, f.sgpa + 8, 16, f.srcpa, 4, f.dstpa, 24);
-		dump("assign sg_pa+8", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(54)) {
-		assign_default(&f);
-		TEST_BEGIN(54);
-		assign_call(&c, f.sgpa + 4, 16, f.srcpa, 4, f.dstpa, 24);
-		dump("assign sg_pa+4", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(55)) {
-		assign_default(&f);
-		TEST_BEGIN(55);
-		assign_call(&c, f.sgpa, 16, f.srcpa + 2, 4, f.dstpa, 24);
-		dump("assign src_pa+2", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(56)) {
-		assign_default(&f);
-		TEST_BEGIN(56);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa + 8, 24);
-		dump("assign dst_pa+8", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(57)) {
-		assign_default(&f);
-		TEST_BEGIN(57);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 0, f.dstpa, 24);
-		dump("assign src_len=0", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(58)) {
-		assign_default(&f);
-		TEST_BEGIN(58);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 0);
-		dump("assign dst_len=0", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(59)) {
-		assign_default(&f);
-		*(u32 *)(f.src + 0) = 0x2d;
-		*(u32 *)(f.dst + 0) = 0x3d;
-		TEST_BEGIN(59);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-		dump("assign src=2d dst=3d", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(60)) {
-		assign_default(&f);
-		*(u32 *)(f.src + 0) = 3;
-		*(u32 *)(f.src + 4) = 0x2d;
-		*(u32 *)(f.dst + 0) = 0x31;
-		TEST_BEGIN(60);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 8, f.dstpa, 24);
-		dump("assign src=3,2d dst=31", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(61)) {
-		assign_default(&f);
-		*(u32 *)(f.src + 0) = 0x2d;
-		*(u32 *)(f.dst + 0) = 3;
-		*(u32 *)(f.dst + 24) = 0x31;
-		TEST_BEGIN(61);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 48);
-		dump("assign src=2d dst=3,31", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(62)) {
-		assign_default(&f);
-		TEST_BEGIN(62);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 25);
-		dump("assign dst_len=25", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(63)) {
-		assign_default(&f);
-		TEST_BEGIN(63);
-		assign_call(&c, f.sgpa, 17, f.srcpa, 4, f.dstpa, 24);
-		dump("assign sg_len=17", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(64)) {
-		assign_default(&f);
-		TEST_BEGIN(64);
-		assign_call(&c, f.sgpa, 0x210, f.srcpa, 4, f.dstpa, 24);
-		dump("assign sg_len=0x210", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(65)) {
-		assign_default(&f);
-		*(u64 *)(f.sg + 0) = f.mempa + 0x80;
-		TEST_BEGIN(65);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-		dump("assign sg addr+0x80", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(66)) {
-		assign_default(&f);
-		*(u64 *)(f.sg + 8) = 0x1001;
-		TEST_BEGIN(66);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-		dump("assign sg size=1001", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(67)) {
-		assign_default(&f);
-		*(u32 *)(f.src + 0) = 0x3e;
-		*(u32 *)(f.dst + 0) = 3;
-		TEST_BEGIN(67);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-		dump("assign src=3e dst=3", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	if (want(68)) {
-		assign_default(&f);
-		*(u32 *)(f.src + 0) = 0x40;
-		*(u32 *)(f.dst + 0) = 3;
-		TEST_BEGIN(68);
-		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-		dump("assign src=40 dst=3", &c);
-		TEST_END(c.x[0] != 0);
-	}
-	/* pages deliberately not freed: a successful/partial assign may change ownership */
-}
-
-/* ---- phase 6: extra HVC handler targeted probes (69..80) ------------------------- */
-static void phase6_hvc_extra(void)
+static void assign_go(int id, const char *what, struct assign_fx *f,
+		      u64 sg_len, u64 src_len, u64 dst_len)
 {
 	struct xregs c;
 
-	if (test_id && (test_id < 69 || test_id > 80))
-		return;
-
-	if (want(69)) { HVC_T(69, hvc_0x6001, 0, 0, 0, 0, "hvc 0x6001 create_partition zero"); }
-	if (want(70)) { HVC_T(70, hvc_0x6002, 0, 0, 0, 0, "hvc 0x6002 create_cspace zero"); }
-	if (want(71)) { HVC_T(71, hvc_0x6007, 0, 0, 0, 0, "hvc 0x6007 create_msgqueue zero"); }
-	if (want(72)) { HVC_T(72, hvc_0x600a, 0, 0, 0, 0, "hvc 0x600a create_vic zero"); }
-	if (want(73)) { HVC_T(73, hvc_0x600b, 0, 0, 0, 0, "hvc 0x600b create_vpm_group zero"); }
-	if (want(74)) { HVC_T(74, hvc_0x6010, 0, 0, 0, 0, "hvc 0x6010 doorbell_bind_virq zero"); }
-	if (want(75)) { HVC_T(75, hvc_0x6017, 0, 0, 0, 0, "hvc 0x6017 msgq_bind_send_virq zero"); }
-	if (want(76)) { HVC_T(76, hvc_0x6023, 0, 0, 0, 0, "hvc 0x6023 cspace_copy_cap zero"); }
-	if (want(77)) { HVC_T(77, hvc_0x6026, 0, 0, 0, 0, "hvc 0x6026 hwirq_bind_virq zero"); }
-	if (want(78)) { HVC_T(78, hvc_0x6028, 0, 0, 0, 0, "hvc 0x6028 vic_configure zero"); }
-	if (want(79)) { HVC_T(79, hvc_0x602b, 0, 0, 0, 0, "hvc 0x602b addrspace_map zero"); }
-	if (want(80)) { HVC_T(80, hvc_0x6062, 0, 0, 0, 0, "hvc 0x6062 addrspace_attach_vdevice zero"); }
-}
-
-/* ---- phase 7: qhee_hyp_assign positive / boundary probes (81..96) ---------------- */
-static void assign_test_begin(int id, struct assign_fx *f, struct xregs *c,
-			      const char *what, u64 sg_pa, u64 sg_len,
-			      u64 src_pa, u64 src_len, u64 dst_pa, u64 dst_len)
-{
-	(void)f;
 	TEST_BEGIN(id);
-	assign_call(c, sg_pa, sg_len, src_pa, src_len, dst_pa, dst_len);
-	dump(what, c);
+	assign_call(&c, f->sgpa, sg_len, f->srcpa, src_len, f->dstpa, dst_len);
+	dump(what, &c);
 	TEST_END(1);
 }
 
-static void phase7_assign_positive(void)
+static void put_dst(struct assign_fx *f, int i, u32 vmid, u32 perm)
 {
-	struct xregs c;
-	struct assign_fx f;
+	*(u32 *)(f->dst + i * 24 + 0) = vmid;
+	*(u32 *)(f->dst + i * 24 + 4) = perm;
+}
+
+static void fill_sg(struct assign_fx *f, int n, u64 addr, u64 size)
+{
 	int i;
 
-	if (test_id && (test_id < 81 || test_id > 96))
+	for (i = 0; i < n; i++) {
+		*(u64 *)(f->sg + i * 16 + 0) = addr;
+		*(u64 *)(f->sg + i * 16 + 8) = size;
+	}
+}
+
+/* ---- phase L1: HVC basic probes (1..10) ------------------------------------------- */
+static void phaseL_hvc_basic(void)
+{
+	struct xregs c;
+
+	if (test_id && (test_id < 1 || test_id > 10))
 		return;
 
-	if (assign_setup(&f)) {
-		EL2T("assign_setup failed");
-		return;
-	}
+	if (want(1)) { TEST_BEGIN(1); hvc_0x6000(&c, 0,0,0,0,0,0,0,0); dump("hvc 6000 identify zero", &c); TEST_END(1); }
+	if (want(2)) { TEST_BEGIN(2); hvc_0x6000(&c, 1,2,3,4,5,6,7); dump("hvc 6000 identify args 1..7", &c); TEST_END(1); }
+	if (want(3)) { TEST_BEGIN(3); hvc_0x603b(&c, 0,0,0,0,0,0,0,0); dump("hvc 603b yield 0,0", &c); TEST_END(1); }
+	if (want(4)) { TEST_BEGIN(4); hvc_0x603b(&c, 1,0,0,0,0,0,0,0); dump("hvc 603b yield 1,0", &c); TEST_END(1); }
+	if (want(5)) { TEST_BEGIN(5); hvc_0x603b(&c, 1,1,0,0,0,0,0,0); dump("hvc 603b yield 1,1", &c); TEST_END(1); }
+	if (want(6)) { TEST_BEGIN(6); hvc_0x603b(&c, 1,2,0,0,0,0,0,0); dump("hvc 603b yield 1,2", &c); TEST_END(1); }
+	if (want(7)) { TEST_BEGIN(7); hvc_0x603b(&c, 1,3,0,0,0,0,0,0); dump("hvc 603b yield 1,3", &c); TEST_END(1); }
+	if (want(8)) { TEST_BEGIN(8); hvc_0x603b(&c, 1,0xffffffffULL,0,0,0,0,0,0); dump("hvc 603b yield 1,-1", &c); TEST_END(1); }
+	if (want(9)) { TEST_BEGIN(9); hvc_0x603f(&c, 1,2,0,0,0,0,0,0); dump("hvc 603f trace 1,2", &c); TEST_END(1); }
+	if (want(10)) { TEST_BEGIN(10); hvc_0x603f(&c, 0,0,0,0,0,0,0,0); dump("hvc 603f trace 0,0", &c); TEST_END(1); }
+}
 
-	if (want(81)) {
-		assign_default(&f);
-		assign_test_begin(81, &f, &c, "assign valid dst=2d", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(82)) {
-		assign_default(&f);
-		*(u32 *)(f.dst + 0) = 0x31;
-		assign_test_begin(82, &f, &c, "assign valid dst=31", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(83)) {
-		assign_default(&f);
-		*(u32 *)(f.dst + 0) = 0x3a;
-		assign_test_begin(83, &f, &c, "assign valid dst=3a", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(84)) {
-		assign_default(&f);
-		*(u32 *)(f.dst + 0) = 0x3d;
-		assign_test_begin(84, &f, &c, "assign valid dst=3d", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(85)) {
-		assign_default(&f);
-		*(u64 *)(f.sg + 8) = 0x8000000000001000ULL;
-		assign_test_begin(85, &f, &c, "assign sg size bit63", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(86)) {
-		assign_default(&f);
-		*(u64 *)(f.sg + 0) = 0xfffffffffffff000ULL;
-		*(u64 *)(f.sg + 8) = 0x2000;
-		assign_test_begin(86, &f, &c, "assign sg addr wrap", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(87)) {
-		assign_default(&f);
-		assign_test_begin(87, &f, &c, "assign sg_len=0", f.sgpa, 0, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(88)) {
-		assign_default(&f);
-		*(u64 *)(f.sg + 8) = 0;
-		assign_test_begin(88, &f, &c, "assign sg size=0", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(89)) {
-		assign_default(&f);
-		for (i = 0; i < 32; i++) {
-			*(u64 *)(f.sg + i * 16 + 0) = f.mempa;
-			*(u64 *)(f.sg + i * 16 + 8) = 0x1000;
-		}
-		assign_test_begin(89, &f, &c, "assign 32 sg entries", f.sgpa, 0x200, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(90)) {
-		assign_default(&f);
-		for (i = 0; i < 33; i++) {
-			*(u64 *)(f.sg + i * 16 + 0) = f.mempa;
-			*(u64 *)(f.sg + i * 16 + 8) = 0x1000;
-		}
-		assign_test_begin(90, &f, &c, "assign 33 sg entries", f.sgpa, 0x210, f.srcpa, 4, f.dstpa, 24);
-	}
-	if (want(91)) {
-		assign_default(&f);
-		for (i = 0; i < 16; i++)
-			*(u32 *)(f.dst + i * 24) = 0x2d;
-		assign_test_begin(91, &f, &c, "assign dst_len=0x180", f.sgpa, 16, f.srcpa, 4, f.dstpa, 0x180);
-	}
-	if (want(92)) {
-		assign_default(&f);
-		for (i = 1; i < 1024; i++)
-			*(u32 *)(f.src + i * 4) = 0;
-		assign_test_begin(92, &f, &c, "assign src_len=0x1000", f.sgpa, 16, f.srcpa, 0x1000, f.dstpa, 24);
-	}
-	if (want(93)) {
-		assign_default(&f);
-		*(u32 *)(f.dst + 4) = 0xffffffff;
+/* ---- phase L2: assign src/dst matrix (11..44) ------------------------------------- */
+static void phaseL_assign_matrix(void)
+{
+	struct assign_fx f;
+
+	if (test_id && (test_id < 11 || test_id > 44))
+		return;
+	if (assign_setup(&f)) { EL2T("assign_setup failed"); return; }
+
+	if (want(11)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x2d; assign_go(11, "assign src=2d dst=3", &f, 16, 4, 24); }
+	if (want(12)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x31; assign_go(12, "assign src=31 dst=3", &f, 16, 4, 24); }
+	if (want(13)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x32; assign_go(13, "assign src=32 dst=3", &f, 16, 4, 24); }
+	if (want(14)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x34; assign_go(14, "assign src=34 dst=3", &f, 16, 4, 24); }
+	if (want(15)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x35; assign_go(15, "assign src=35 dst=3", &f, 16, 4, 24); }
+	if (want(16)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x3a; assign_go(16, "assign src=3a dst=3", &f, 16, 4, 24); }
+	if (want(17)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x3d; assign_go(17, "assign src=3d dst=3", &f, 16, 4, 24); }
+	if (want(18)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x36; assign_go(18, "assign src=36 dst=3", &f, 16, 4, 24); }
+	if (want(19)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x37; assign_go(19, "assign src=37 dst=3", &f, 16, 4, 24); }
+	if (want(20)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x3e; assign_go(20, "assign src=3e dst=3", &f, 16, 4, 24); }
+	if (want(21)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x0c; assign_go(21, "assign src=0c dst=3", &f, 16, 4, 24); }
+	if (want(22)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x3b; assign_go(22, "assign src=3b dst=3", &f, 16, 4, 24); }
+	if (want(23)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x1f; assign_go(23, "assign src=1f dst=3", &f, 16, 4, 24); }
+	if (want(24)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x39; assign_go(24, "assign src=39 dst=3", &f, 16, 4, 24); }
+	if (want(25)) { assign_reset(&f); *(u32 *)(f.src + 0) = 0x40; assign_go(25, "assign src=40 dst=3", &f, 16, 4, 24); }
+	if (want(26)) { assign_reset(&f); *(u32 *)(f.src + 0) = 3;    assign_go(26, "assign src=3 dst=3", &f, 16, 4, 24); }
+	if (want(27)) { assign_reset(&f); *(u32 *)(f.src + 0) = 2;    assign_go(27, "assign src=2 dst=3", &f, 16, 4, 24); }
+	if (want(28)) { assign_reset(&f); *(u32 *)(f.dst + 0) = 0x40; assign_go(28, "assign src=2d dst=40", &f, 16, 4, 24); }
+	if (want(29)) { assign_reset(&f); *(u32 *)(f.dst + 0) = 0x31; assign_go(29, "assign src=2d dst=31", &f, 16, 4, 24); }
+	if (want(30)) { assign_reset(&f); *(u32 *)(f.dst + 0) = 0x2d; assign_go(30, "assign src=2d dst=2d", &f, 16, 4, 24); }
+	if (want(31)) { assign_reset(&f); *(u32 *)(f.dst + 4) = 4; assign_go(31, "assign src=2d dst=3 perm=4", &f, 16, 4, 24); }
+	if (want(32)) { assign_reset(&f); *(u32 *)(f.dst + 4) = 2; assign_go(32, "assign src=2d dst=3 perm=2", &f, 16, 4, 24); }
+	if (want(33)) { assign_reset(&f); *(u32 *)(f.dst + 4) = 0; assign_go(33, "assign src=2d dst=3 perm=0", &f, 16, 4, 24); }
+	if (want(34)) {
+		assign_reset(&f);
+		*(u32 *)(f.dst + 4) = 0xff;
 		*(u64 *)(f.dst + 8) = 0xdeadbeefcafebabeULL;
 		*(u64 *)(f.dst + 16) = 0x1122334455667788ULL;
-		assign_test_begin(93, &f, &c, "assign dst perm/ctx odd", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		assign_go(34, "assign src=2d dst=3 perm=ff ctx odd", &f, 16, 4, 24);
 	}
+	if (want(35)) { assign_reset(&f); *(u32 *)(f.src + 4) = 0x31; assign_go(35, "assign src=[2d,31] dst=3", &f, 16, 8, 24); }
+	if (want(36)) { assign_reset(&f); *(u32 *)(f.src + 4) = 3;    assign_go(36, "assign src=[2d,3] dst=3", &f, 16, 8, 24); }
+	if (want(37)) { assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.src + 4) = 0x2d; assign_go(37, "assign src=[3,2d] dst=3", &f, 16, 8, 24); }
+	if (want(38)) { assign_reset(&f); *(u32 *)(f.src + 4) = 0x3e; assign_go(38, "assign src=[2d,3e] dst=3", &f, 16, 8, 24); }
+	if (want(39)) { assign_reset(&f); *(u32 *)(f.src + 4) = 0x3d; assign_go(39, "assign src=[2d,3d] dst=3", &f, 16, 8, 24); }
+	if (want(40)) { assign_reset(&f); put_dst(&f, 1, 0x40, 7); assign_go(40, "assign src=2d dst=[3,40]", &f, 16, 4, 48); }
+	if (want(41)) { assign_reset(&f); put_dst(&f, 1, 3, 7);    assign_go(41, "assign src=2d dst=[3,3]", &f, 16, 4, 48); }
+	if (want(42)) { assign_reset(&f); put_dst(&f, 1, 0x3e, 7); assign_go(42, "assign src=2d dst=[3,3e]", &f, 16, 4, 48); }
+	if (want(43)) { assign_reset(&f); put_dst(&f, 1, 2, 7);    assign_go(43, "assign src=2d dst=[3,2]", &f, 16, 4, 48); }
+	if (want(44)) { assign_reset(&f); *(u32 *)(f.src + 4) = 0x2d; assign_go(44, "assign src=[2d,2d] dst=3", &f, 16, 8, 24); }
+}
+
+/* ---- phase L3: SG shapes (45..61) ------------------------------------------------- */
+static void phaseL_sg_shapes(void)
+{
+	struct assign_fx f;
+
+	if (test_id && (test_id < 45 || test_id > 61))
+		return;
+	if (assign_setup(&f)) { EL2T("assign_setup failed"); return; }
+
+	if (want(45)) { assign_reset(&f); fill_sg(&f, 2, f.mempa, 0x1000);  assign_go(45, "assign 2 sg", &f, 32, 4, 24); }
+	if (want(46)) { assign_reset(&f); fill_sg(&f, 4, f.mempa, 0x1000);  assign_go(46, "assign 4 sg", &f, 64, 4, 24); }
+	if (want(47)) { assign_reset(&f); fill_sg(&f, 32, f.mempa, 0x1000); assign_go(47, "assign 32 sg", &f, 0x200, 4, 24); }
+	if (want(48)) { assign_reset(&f); fill_sg(&f, 33, f.mempa, 0x1000); assign_go(48, "assign 33 sg", &f, 0x210, 4, 24); }
+	if (want(49)) { assign_reset(&f); fill_sg(&f, 31, f.mempa, 0x1000); assign_go(49, "assign 31 sg", &f, 0x1f0, 4, 24); }
+	if (want(50)) { assign_reset(&f); *(u64 *)(f.sg + 8) = 0x2000ULL;       assign_go(50, "assign sg size=2000", &f, 16, 4, 24); }
+	if (want(51)) { assign_reset(&f); *(u64 *)(f.sg + 8) = 0x10000000ULL;   assign_go(51, "assign sg size=10000000", &f, 16, 4, 24); }
+	if (want(52)) { assign_reset(&f); *(u64 *)(f.sg + 8) = 0x100000000ULL;  assign_go(52, "assign sg size=100000000", &f, 16, 4, 24); }
+	if (want(53)) { assign_reset(&f); *(u64 *)(f.sg + 8) = 0xfffff000ULL;   assign_go(53, "assign sg size=fffff000", &f, 16, 4, 24); }
+	if (want(54)) { assign_reset(&f); *(u64 *)(f.sg + 8) = 0x7ffff000ULL;   assign_go(54, "assign sg size=7ffff000", &f, 16, 4, 24); }
+	if (want(55)) { assign_reset(&f); *(u64 *)(f.sg + 8) = 0;               assign_go(55, "assign sg size=0", &f, 16, 4, 24); }
+	if (want(56)) { assign_reset(&f); *(u64 *)(f.sg + 0) = 0;               assign_go(56, "assign sg addr=0", &f, 16, 4, 24); }
+	if (want(57)) { assign_reset(&f); *(u64 *)(f.sg + 0) = f.mempa + 0x100; assign_go(57, "assign sg addr=mem+100", &f, 16, 4, 24); }
+	if (want(58)) { assign_reset(&f); *(u64 *)(f.sg + 0) = f.mempa + 0x80;  assign_go(58, "assign sg addr=mem+80", &f, 16, 4, 24); }
+	if (want(59)) { assign_reset(&f); *(u64 *)(f.sg + 0) = 0x80000000ULL;   assign_go(59, "assign sg addr=80000000", &f, 16, 4, 24); }
+	if (want(60)) { assign_reset(&f); *(u64 *)(f.sg + 0) = 0xfffff000ULL; *(u64 *)(f.sg + 8) = 0x2000ULL; assign_go(60, "assign sg addr=fffff000 size=2000", &f, 16, 4, 24); }
+	if (want(61)) { assign_reset(&f); *(u64 *)(f.sg + 0) = 0xfffff000ULL; *(u64 *)(f.sg + 8) = 0x1000ULL; assign_go(61, "assign sg addr=fffff000 size=1000", &f, 16, 4, 24); }
+}
+
+/* ---- phase L4: state machine / sequences / overlap (62..71) ----------------------- */
+static void phaseL_sequences(void)
+{
+	struct assign_fx f;
+	struct xregs c;
+
+	if (test_id && (test_id < 62 || test_id > 71))
+		return;
+	if (assign_setup(&f)) { EL2T("assign_setup failed"); return; }
+
+	if (want(62)) {
+		TEST_BEGIN(62);
+		assign_reset(&f);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call1 src=2d dst=3", &c);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call2 src=2d dst=3", &c);
+		TEST_END(1);
+	}
+	if (want(63)) {
+		TEST_BEGIN(63);
+		assign_reset(&f);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call1 src=2d dst=3", &c);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call2 src=2d dst=3", &c);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call3 src=2d dst=3", &c);
+		TEST_END(1);
+	}
+	if (want(64)) {
+		TEST_BEGIN(64);
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3;
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call1 src=3 dst=3", &c);
+		assign_reset(&f); *(u32 *)(f.src + 0) = 0x2d;
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call2 src=2d dst=3", &c);
+		TEST_END(1);
+	}
+	if (want(65)) {
+		TEST_BEGIN(65);
+		assign_reset(&f);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call1 src=2d dst=3", &c);
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call2 src=3 dst=2d", &c);
+		TEST_END(1);
+	}
+	if (want(66)) {
+		TEST_BEGIN(66);
+		assign_reset(&f); *(u32 *)(f.src + 0) = 0x3e;
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call1 src=3e dst=3", &c);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call2 src=3e dst=3", &c);
+		TEST_END(1);
+	}
+	if (want(67)) {
+		TEST_BEGIN(67);
+		assign_reset(&f);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call1 src=2d dst=3", &c);
+		assign_reset(&f); *(u32 *)(f.src + 0) = 0x40;
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("call2 src=40 dst=3", &c);
+		TEST_END(1);
+	}
+	if (want(68)) {
+		TEST_BEGIN(68);
+		assign_reset(&f);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("assign src=2d dst=3", &c);
+		do_smc(&c, 0x02000c1c, 0, 0, 0, 0, 0, 0, 0);
+		dump("smc c1c zero", &c);
+		TEST_END(1);
+	}
+	if (want(69)) {
+		TEST_BEGIN(69);
+		do_smc(&c, 0x02000c1c, 0, 0, 0, 0, 0, 0, 0);
+		dump("smc c1c zero", &c);
+		assign_reset(&f);
+		assign_call(&c, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		dump("assign src=2d dst=3", &c);
+		TEST_END(1);
+	}
+	if (want(70)) { assign_reset(&f); *(u64 *)(f.sg + 0) = f.srcpa; assign_go(70, "assign target=src page", &f, 16, 4, 24); }
+	if (want(71)) { assign_reset(&f); *(u64 *)(f.sg + 0) = f.dstpa; assign_go(71, "assign target=dst page", &f, 16, 4, 24); }
+}
+
+/* ---- HVC sweep table -------------------------------------------------------------- */
+struct hvc_ent {
+	unsigned int idx;
+	void (*fn)(struct xregs *, u64, u64, u64, u64, u64, u64, u64, u64);
+};
+#define HE(i) { 0x##i, hvc_0x##i }
+
+static const struct hvc_ent hvc_sweep_tab[] = {
+	HE(6000), HE(6001), HE(6002), HE(6003), HE(6004), HE(6005), HE(6006), HE(6007), HE(6009), HE(600a),
+	HE(600b), HE(600c), HE(600d), HE(600e), HE(600f), HE(6010), HE(6011), HE(6012), HE(6013), HE(6014),
+	HE(6015), HE(6017), HE(6018), HE(6019), HE(601a), HE(601b), HE(601c), HE(601d), HE(601f), HE(6020),
+	HE(6021), HE(6022), HE(6023), HE(6024), HE(6025), HE(6026), HE(6027), HE(6028), HE(6029), HE(602a),
+	HE(602b), HE(602c), HE(602d), HE(602e), HE(602f), HE(6030), HE(6031), HE(6032), HE(6034), HE(6036),
+	HE(6037), HE(6038), HE(6039), HE(603a), HE(603b), HE(603c), HE(603d), HE(603e), HE(603f), HE(6040),
+	HE(6041), HE(6042), HE(6043), HE(6044), HE(6045), HE(6046), HE(6047), HE(6048), HE(6049), HE(604a),
+	HE(604b), HE(604c), HE(604d), HE(604e), HE(604f), HE(6050), HE(6051), HE(6052), HE(6053), HE(6054),
+	HE(6055), HE(6056), HE(6057), HE(6058), HE(6059), HE(605a), HE(605b), HE(605c), HE(605d), HE(6060),
+	HE(6061), HE(6062), HE(6063), HE(6064), HE(6065), HE(6066), HE(6067), HE(6068),
+};
+
+static void hvc_sweep_args(int id, const char *tag, u64 a0, u64 a1, u64 a2, u64 a3)
+{
+	struct xregs c;
+	unsigned int i;
+
+	TEST_BEGIN(id);
+	for (i = 0; i < ARRAY_SIZE(hvc_sweep_tab); i++) {
+		hvc_sweep_tab[i].fn(&c, a0, a1, a2, a3, 0, 0, 0, 0);
+		if (c.x[0] != 1 || c.x[1] || c.x[2] || c.x[3])
+			EL2T("T%02d sweep[%s] hvc 0x%02x -> x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx",
+			     id, tag, hvc_sweep_tab[i].idx, c.x[0], c.x[1], c.x[2], c.x[3], c.x[4], c.x[5]);
+	}
+	dump("hvc sweep done", &c);
+	TEST_END(1);
+}
+
+/* ---- phase L5: extra HVC probes (72..91) ------------------------------------------ */
+static void phaseL_hvc_extra(void)
+{
+	struct xregs c;
+
+	if (test_id && (test_id < 72 || test_id > 91))
+		return;
+
+	if (want(72)) { TEST_BEGIN(72); hvc_0x6001(&c, 0,0,1,0,0,0,0,0); dump("hvc 6001 x2=1", &c); TEST_END(1); }
+	if (want(73)) { TEST_BEGIN(73); hvc_0x6001(&c, 0,0,0,0,0,0,0,0); dump("hvc 6001 zero", &c); TEST_END(1); }
+	if (want(74)) { TEST_BEGIN(74); hvc_0x6002(&c, 0,0,1,0,0,0,0,0); dump("hvc 6002 x2=1", &c); TEST_END(1); }
+	if (want(75)) { TEST_BEGIN(75); hvc_0x6003(&c, 0,0,1,0,0,0,0,0); dump("hvc 6003 x2=1", &c); TEST_END(1); }
+	if (want(76)) { TEST_BEGIN(76); hvc_0x6004(&c, 0,0,1,0,0,0,0,0); dump("hvc 6004 x2=1", &c); TEST_END(1); }
+	if (want(77)) { TEST_BEGIN(77); hvc_0x6005(&c, 0,0,1,0,0,0,0,0); dump("hvc 6005 x2=1", &c); TEST_END(1); }
+	if (want(78)) { TEST_BEGIN(78); hvc_0x6006(&c, 0,0,1,0,0,0,0,0); dump("hvc 6006 x2=1", &c); TEST_END(1); }
+	if (want(79)) { TEST_BEGIN(79); hvc_0x6007(&c, 0,0,1,0,0,0,0,0); dump("hvc 6007 x2=1", &c); TEST_END(1); }
+	if (want(80)) { TEST_BEGIN(80); hvc_0x600a(&c, 0,0,1,0,0,0,0,0); dump("hvc 600a x2=1", &c); TEST_END(1); }
+	if (want(81)) { TEST_BEGIN(81); hvc_0x600b(&c, 0,0,1,0,0,0,0,0); dump("hvc 600b x2=1", &c); TEST_END(1); }
+	if (want(82)) { TEST_BEGIN(82); hvc_0x605a(&c, 0,0,1,0,0,0,0,0); dump("hvc 605a x2=1", &c); TEST_END(1); }
+	if (want(83)) { TEST_BEGIN(83); hvc_0x605b(&c, 0,0,1,0,0,0,0,0); dump("hvc 605b x2=1", &c); TEST_END(1); }
+	if (want(84)) { TEST_BEGIN(84); hvc_0x6061(&c, 0,0,1,0,0,0,0,0); dump("hvc 6061 x2=1", &c); TEST_END(1); }
+	if (want(85)) { TEST_BEGIN(85); hvc_0x600e(&c, 1,0,0,0,0,0,0,0); dump("hvc 600e x0=1", &c); TEST_END(1); }
+	if (want(86)) { TEST_BEGIN(86); hvc_0x600f(&c, 1,0,0,0,0,0,0,0); dump("hvc 600f x0=1", &c); TEST_END(1); }
+	if (want(87)) { TEST_BEGIN(87); hvc_0x6024(&c, 1,0,0,0,0,0,0,0); dump("hvc 6024 x0=1", &c); TEST_END(1); }
+	if (want(88)) { TEST_BEGIN(88); hvc_0x6036(&c, 1,0,0,0,0,0,0,0); dump("hvc 6036 x0=1", &c); TEST_END(1); }
+	if (want(89)) { TEST_BEGIN(89); hvc_0x6037(&c, 1,0,0,0,0,0,0,0); dump("hvc 6037 x0=1", &c); TEST_END(1); }
+	if (want(90)) hvc_sweep_args(90, "1,2,3,4", 1, 2, 3, 4);
+	if (want(91)) hvc_sweep_args(91, "ffff,1", 0xffff, 1, 0, 0);
+}
+
+/* ---- phase L6: length limits + SMC misc (92..96) ---------------------------------- */
+static void phaseL_limits(void)
+{
+	struct assign_fx f;
+	struct xregs c;
+	int i;
+
+	if (test_id && (test_id < 92 || test_id > 96))
+		return;
+	if (assign_setup(&f)) { EL2T("assign_setup failed"); return; }
+
+	if (want(92)) { assign_reset(&f); assign_go(92, "assign src_len=1f4", &f, 16, 0x1f4, 24); }
+	if (want(93)) { assign_reset(&f); assign_go(93, "assign src_len=1f8", &f, 16, 0x1f8, 24); }
 	if (want(94)) {
-		assign_default(&f);
-		*(u64 *)(f.sg + 8) = 0x10001000ULL;
-		assign_test_begin(94, &f, &c, "assign sg size=10001000", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		assign_reset(&f);
+		for (i = 0; i < 62; i++) put_dst(&f, i, 3, 7);
+		assign_go(94, "assign dst_len=5d0 (62 entries)", &f, 16, 4, 0x5d0);
 	}
 	if (want(95)) {
-		assign_default(&f);
-		*(u64 *)(f.sg + 16) = f.mempa;
-		*(u64 *)(f.sg + 24) = 0x1000;
-		assign_test_begin(95, &f, &c, "assign 2 sg entries", f.sgpa, 32, f.srcpa, 4, f.dstpa, 24);
+		assign_reset(&f);
+		for (i = 0; i < 63; i++) put_dst(&f, i, 3, 7);
+		assign_go(95, "assign dst_len=5e8 (63 entries)", &f, 16, 4, 0x5e8);
 	}
 	if (want(96)) {
-		assign_default(&f);
-		*(u64 *)(f.sg + 0) = 0x8000000000000000ULL;
-		assign_test_begin(96, &f, &c, "assign sg addr bit63", f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
+		TEST_BEGIN(96);
+		do_smc(&c, 0x02000c1c, 0, 0, 0, 0, 0, 0, 0);
+		dump("smc 0x02000c1c zero", &c);
+		do_smc(&c, 0x02001801, 0, 0, 0, 0, 0, 0, 0);
+		dump("smc 0x02001801 zero", &c);
+		do_smc(&c, 0x02001901, 0, 0, 0, 0, 0, 0, 0);
+		dump("smc 0x02001901 zero", &c);
+		do_smc(&c, 0x02001906, 0, 0, 0, 0, 0, 0, 0);
+		dump("smc 0x02001906 zero", &c);
+		TEST_END(1);
 	}
 }
 
@@ -943,28 +691,22 @@ static int __init el2test_init(void)
 	}
 	state_init();
 	if (test_id == 0) {
-		phase1_smoke();
-		phase2_assign_negative();
-		phase3_hvc_targeted();
-		phase4_sweeps();
-		phase5_assign_negative();
-		phase6_hvc_extra();
-		phase7_assign_positive();
+		phaseL_hvc_basic();
+		phaseL_assign_matrix();
+		phaseL_sg_shapes();
+		phaseL_sequences();
+		phaseL_hvc_extra();
+		phaseL_limits();
 		state_paint(PH_DONE, 0xff);
 		EL2T("module load end (test_id=0)");
 		return 0;
 	}
-	if (test_id <= 13) {
-		phase1_smoke();
-	} else if (test_id <= 24) {
-		phase2_assign_negative();
-	} else {
-		phase3_hvc_targeted();
-		phase4_sweeps();
-		phase5_assign_negative();
-		phase6_hvc_extra();
-		phase7_assign_positive();
-	}
+	phaseL_hvc_basic();
+	phaseL_assign_matrix();
+	phaseL_sg_shapes();
+	phaseL_sequences();
+	phaseL_hvc_extra();
+	phaseL_limits();
 	state_paint(PH_DONE, test_id);
 	EL2T("module load end (test_id=%d) rc=-EAGAIN", test_id);
 	/* Return an error so the kernel unloads us; initramfs reloads for the next test. */
@@ -979,5 +721,6 @@ static void __exit el2test_exit(void)
 
 module_init(el2test_init);
 module_exit(el2test_exit);
+
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("tb710fu EL1->EL2 interface probe + fb state panel (Gunyah/QHEE)");
+MODULE_DESCRIPTION("EL1->EL2 interface probe (set L: qhee_hyp_assign positive direction + HVC follow-up)");
