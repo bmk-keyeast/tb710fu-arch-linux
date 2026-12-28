@@ -503,6 +503,7 @@ static void phase3_hvc_targeted(void)
 		base = c.x[0];
 		EL2T("T27 chan scan base cap=0 x0=%llx x1=%llx", c.x[0], c.x[1]);
 		for (cap = 1; cap < 1024; cap++) {
+			fb_progress((int)(cap & 0xff));
 			hvc_0x6036(&c, cap, 0, 0, 0, 0, 0, 0, 0);
 			if (c.x[0] != base || c.x[1] != 0) {
 				n_diff++;
