@@ -72,6 +72,9 @@ module_param(fb_stride, uint, 0444);
 
 enum { PH_INIT = 0, PH_PRE, PH_OK, PH_BAD, PH_DONE };
 
+/* Keep the diagnostic panel below the fbcon text area (screen is 3200x2000). */
+#define FB_Y_OFF 1200
+
 static u32 __iomem *fb_base;
 
 static void fb_fill(int x, int y, int w, int h, u32 color)
@@ -101,7 +104,7 @@ static void state_paint(int phase, int id)
 	if (!fb_base) return;
 
 	for (i = 0; i < 8; i++)
-		fb_fill(i * 400, 0, 400, 8, bars[i]);
+		fb_fill(i * 400, FB_Y_OFF + 0, 400, 8, bars[i]);
 
 	switch (phase) {
 	case PH_INIT: phase_col = C_CYAN; break;
@@ -110,10 +113,10 @@ static void state_paint(int phase, int id)
 	case PH_BAD:  phase_col = C_RED; break;
 	case PH_DONE: phase_col = C_BLUE; break;
 	}
-	fb_fill(0, 8, (int)fb_w, 8, phase_col);
+	fb_fill(0, FB_Y_OFF + 8, (int)fb_w, 8, phase_col);
 
 	for (i = 0; i < 8; i++)
-		fb_fill(i * 128, 16, 128, 64,
+		fb_fill(i * 128, FB_Y_OFF + 16, 128, 64,
 			(id & (1 << i)) ? C_WHITE : C_BLACK);
 	wmb();
 	dsb(sy);
@@ -459,7 +462,7 @@ static void fb_progress(int id)
 	if (!fb_base)
 		return;
 	for (i = 0; i < 8; i++)
-		fb_fill(i * 128, 16, 128, 64,
+		fb_fill(i * 128, FB_Y_OFF + 16, 128, 64,
 			(id & (1 << i)) ? C_WHITE : C_BLACK);
 	wmb();
 	dsb(sy);
@@ -815,6 +818,7 @@ static void assign_test_begin(int id, struct assign_fx *f, struct xregs *c,
 			      const char *what, u64 sg_pa, u64 sg_len,
 			      u64 src_pa, u64 src_len, u64 dst_pa, u64 dst_len)
 {
+	(void)f;
 	TEST_BEGIN(id);
 	assign_call(c, sg_pa, sg_len, src_pa, src_len, dst_pa, dst_len);
 	dump(what, c);
