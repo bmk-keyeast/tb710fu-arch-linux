@@ -18,6 +18,12 @@
  * The module paints BEFORE every HVC/SMC and again after it returns, so an EL2 assert
  * (wfe hang, no panic/reboot) leaves the last phase + test ID frozen on the display.
  * All results are also printed via pr_emerg "EL2TEST:" (-> tty0 + ramoops console).
+ *
+ * test_id=0 (default): run all tests in one module load (original behaviour).
+ * test_id=1..24      : run only that test; module init returns -EAGAIN at the end so the
+ *                      module is auto-unloaded and the initramfs can insmod the next id.
+ *                      This lets the initramfs keep a per-test scoreboard on durable
+ *                      block storage before every insmod.
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -26,9 +32,15 @@
 #include <linux/gfp.h>
 #include <linux/io.h>
 #include <linux/delay.h>
+#include <linux/errno.h>
 #include <asm/memory.h>
+#include <asm/barrier.h>
 
 #define EL2T(fmt, ...) pr_emerg("EL2TEST: " fmt "\n", ##__VA_ARGS__)
+
+static int test_id;
+module_param(test_id, int, 0444);
+MODULE_PARM_DESC(test_id, "run only this test id 1..24 (0 = run all)");
 
 /* ---- framebuffer state panel ---------------------------------------------------- */
 static unsigned long long fb_pa = 0xd5100000ULL;
@@ -164,6 +176,11 @@ static noinline void do_smc(struct xregs *c, u64 fid, u64 a1, u64 a2, u64 a3,
 /* ---- test sequencing ------------------------------------------------------------ */
 static int g_id;
 
+static bool want(int id)
+{
+	return test_id == 0 || test_id == id;
+}
+
 static void dump(const char *what, struct xregs *c)
 {
 	EL2T("T%02d %s -> x0=%llx x1=%llx x2=%llx x3=%llx", g_id, what,
@@ -171,57 +188,67 @@ static void dump(const char *what, struct xregs *c)
 	     (unsigned long long)c->x[2], (unsigned long long)c->x[3]);
 }
 
-/* mark PRE (yellow) with test id, run, then OK(green)/BAD(red) based on expect() */
-#define TEST_BEGIN(id) do { g_id = (id); state_paint(PH_PRE, g_id); } while (0)
+/* mark PRE (yellow) with test id, log PRE + dsb so the marker reaches DRAM,
+ * then run; TEST_END paints OK(green)/BAD(red) based on expect() */
+#define TEST_BEGIN(id) do { g_id = (id); state_paint(PH_PRE, g_id); \
+	EL2T("T%02d PRE", g_id); dsb(sy); } while (0)
 #define TEST_END(ok)   do { state_paint((ok) ? PH_OK : PH_BAD, g_id); \
-                            EL2T("T%02d %s", g_id, (ok) ? "PASS" : "UNEXPECTED"); } while (0)
+                            EL2T("T%02d %s", g_id, (ok) ? "PASS" : "UNEXPECTED"); \
+                            dsb(sy); } while (0)
 
 static void phase1_smoke(void)
 {
 	struct xregs c;
 
-	EL2T("--- phase1 HVC smoke ---");
+	if (test_id == 0) EL2T("--- phase1 HVC smoke ---");
 
-	TEST_BEGIN(1);
-	hvc_0x6000(&c, 0, 0, 0, 0, 0, 0, 0, 0);
-	dump("hvc 0x6000 identify", &c);
-	/* API version 1 in low 14 bits, bit15 = 64-bit */
-	TEST_END((c.x[0] & 0x3fff) == 1 && (c.x[0] & 0x8000));
+	if (want(1)) {
+		TEST_BEGIN(1);
+		hvc_0x6000(&c, 0, 0, 0, 0, 0, 0, 0, 0);
+		dump("hvc 0x6000 identify", &c);
+		/* API version 1 in low 14 bits, bit15 = 64-bit */
+		TEST_END((c.x[0] & 0x3fff) == 1 && (c.x[0] & 0x8000));
+	}
+	if (want(2)) { TEST_BEGIN(2); hvc_0x6008(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6008 unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
+	if (want(3)) { TEST_BEGIN(3); hvc_0x6016(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6016 unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
+	if (want(4)) { TEST_BEGIN(4); hvc_0x601e(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x601e unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
+	if (want(5)) { TEST_BEGIN(5); hvc_0x6033(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6033 unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
+	if (want(6)) { TEST_BEGIN(6); hvc_0x6035(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6035 unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
+	if (want(7)) { TEST_BEGIN(7); hvc_0x605e(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x605e unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
+	if (want(8)) { TEST_BEGIN(8); hvc_0x605f(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x605f unimpl", &c); TEST_END(c.x[0] == ~0ULL); }
+	if (want(9)) {
+		TEST_BEGIN(9);
+		hvc_0x6069(&c, 0,0,0,0,0,0,0,0);
+		dump("hvc 0x6069 out-of-range", &c);
+		TEST_END(c.x[0] == ~0ULL);
+	}
 
-	TEST_BEGIN(2); hvc_0x6008(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6008 unimpl", &c); TEST_END(c.x[0] == ~0ULL);
-	TEST_BEGIN(3); hvc_0x6016(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6016 unimpl", &c); TEST_END(c.x[0] == ~0ULL);
-	TEST_BEGIN(4); hvc_0x601e(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x601e unimpl", &c); TEST_END(c.x[0] == ~0ULL);
-	TEST_BEGIN(5); hvc_0x6033(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6033 unimpl", &c); TEST_END(c.x[0] == ~0ULL);
-	TEST_BEGIN(6); hvc_0x6035(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x6035 unimpl", &c); TEST_END(c.x[0] == ~0ULL);
-	TEST_BEGIN(7); hvc_0x605e(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x605e unimpl", &c); TEST_END(c.x[0] == ~0ULL);
-	TEST_BEGIN(8); hvc_0x605f(&c, 0,0,0,0,0,0,0,0); dump("hvc 0x605f unimpl", &c); TEST_END(c.x[0] == ~0ULL);
+	if (test_id == 0) EL2T("--- phase1 SMC smoke ---");
 
-	TEST_BEGIN(9);
-	hvc_0x6069(&c, 0,0,0,0,0,0,0,0);
-	dump("hvc 0x6069 out-of-range", &c);
-	TEST_END(c.x[0] == ~0ULL);
-
-	EL2T("--- phase1 SMC smoke ---");
-
-	TEST_BEGIN(10);
-	do_smc(&c, 0x0200ffff, 0,0,0,0,0,0,0);
-	dump("smc 0x0200ffff unregistered", &c);
-	TEST_END(c.x[0] != 0);           /* any EL2 error code (not OK=0) */
-
-	TEST_BEGIN(11);
-	do_smc(&c, 0x02000403, 0,0,0,0,0,0,0);
-	dump("smc 0x02000403", &c);
-	TEST_END(1);                     /* informational */
-
-	TEST_BEGIN(12);
-	do_smc(&c, 0x02000601, 0,0,0,0,0,0,0);
-	dump("smc 0x02000601", &c);
-	TEST_END(1);
-
-	TEST_BEGIN(13);
-	do_smc(&c, 0x02000c16, 0,0,0,0,0,0,0);
-	dump("smc 0x02000c16 all-null", &c);
-	TEST_END(c.x[0] != 0);
+	if (want(10)) {
+		TEST_BEGIN(10);
+		do_smc(&c, 0x0200ffff, 0,0,0,0,0,0,0);
+		dump("smc 0x0200ffff unregistered", &c);
+		TEST_END(c.x[0] != 0);           /* any EL2 error code (not OK=0) */
+	}
+	if (want(11)) {
+		TEST_BEGIN(11);
+		do_smc(&c, 0x02000403, 0,0,0,0,0,0,0);
+		dump("smc 0x02000403", &c);
+		TEST_END(1);                     /* informational */
+	}
+	if (want(12)) {
+		TEST_BEGIN(12);
+		do_smc(&c, 0x02000601, 0,0,0,0,0,0,0);
+		dump("smc 0x02000601", &c);
+		TEST_END(1);
+	}
+	if (want(13)) {
+		TEST_BEGIN(13);
+		do_smc(&c, 0x02000c16, 0,0,0,0,0,0,0);
+		dump("smc 0x02000c16 all-null", &c);
+		TEST_END(c.x[0] != 0);
+	}
 }
 
 /*
@@ -246,6 +273,9 @@ static void phase2_assign_negative(void)
 	u64 pa, sg, src, dst;
 	struct xregs c;
 
+	if (test_id && (test_id < 14 || test_id > 24))
+		return;
+
 	pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	if (!pg) { EL2T("alloc_page failed"); return; }
 	va = page_address(pg);
@@ -258,51 +288,79 @@ static void phase2_assign_negative(void)
 	*(u32 *)(va + 0x200) = 3;
 	*(u32 *)(va + 0x204) = 7;
 
-	EL2T("--- phase2-A MP_ASSIGN negative ---");
+	if (test_id == 0) EL2T("--- phase2-A MP_ASSIGN negative ---");
 
-	TEST_BEGIN(14); assign_neg_call(&c, 0, 16, src, 4, dst, 24, 0);   dump("assign sg=NULL", &c);         TEST_END(c.x[0] != 0);
-	TEST_BEGIN(15); assign_neg_call(&c, sg, 17, src, 4, dst, 24, 0);  dump("assign sg_len=17", &c);       TEST_END(c.x[0] != 0);
-	TEST_BEGIN(16); assign_neg_call(&c, sg, 0x210, src, 4, dst, 24, 0); dump("assign sg_len=0x210", &c);  TEST_END(c.x[0] != 0);
+	if (want(14)) { TEST_BEGIN(14); assign_neg_call(&c, 0, 16, src, 4, dst, 24, 0);   dump("assign sg=NULL", &c);         TEST_END(c.x[0] != 0); }
+	if (want(15)) { TEST_BEGIN(15); assign_neg_call(&c, sg, 17, src, 4, dst, 24, 0);  dump("assign sg_len=17", &c);       TEST_END(c.x[0] != 0); }
+	if (want(16)) { TEST_BEGIN(16); assign_neg_call(&c, sg, 0x210, src, 4, dst, 24, 0); dump("assign sg_len=0x210", &c);  TEST_END(c.x[0] != 0); }
 
-	*(u64 *)(va + 0x000) = (u64)(pa | 0x80);
-	TEST_BEGIN(17); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign sg unaligned", &c);    TEST_END(c.x[0] != 0);
-	*(u64 *)(va + 0x000) = (u64)pa;
+	if (want(17)) {
+		*(u64 *)(va + 0x000) = (u64)(pa | 0x80);
+		TEST_BEGIN(17); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign sg unaligned", &c);    TEST_END(c.x[0] != 0);
+		*(u64 *)(va + 0x000) = (u64)pa;
+	}
 
-	*(u64 *)(va + 0x008) = 0x1001;
-	TEST_BEGIN(18); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign sg_size unaligned", &c); TEST_END(c.x[0] != 0);
-	*(u64 *)(va + 0x008) = 0x1000;
+	if (want(18)) {
+		*(u64 *)(va + 0x008) = 0x1001;
+		TEST_BEGIN(18); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign sg_size unaligned", &c); TEST_END(c.x[0] != 0);
+		*(u64 *)(va + 0x008) = 0x1000;
+	}
 
-	TEST_BEGIN(19); assign_neg_call(&c, sg, 16, src, 5, dst, 24, 0);  dump("assign src_len=5", &c);       TEST_END(c.x[0] != 0);
-	TEST_BEGIN(20); assign_neg_call(&c, sg, 16, src, 4, dst, 25, 0);  dump("assign dst_len=25", &c);      TEST_END(c.x[0] != 0);
+	if (want(19)) { TEST_BEGIN(19); assign_neg_call(&c, sg, 16, src, 5, dst, 24, 0);  dump("assign src_len=5", &c);       TEST_END(c.x[0] != 0); }
+	if (want(20)) { TEST_BEGIN(20); assign_neg_call(&c, sg, 16, src, 4, dst, 25, 0);  dump("assign dst_len=25", &c);      TEST_END(c.x[0] != 0); }
 
-	*(u32 *)(va + 0x100) = 0x3e;
-	TEST_BEGIN(21); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign src vmid=0x3e", &c);   TEST_END(c.x[0] != 0);
+	if (want(21)) {
+		*(u32 *)(va + 0x100) = 0x3e;
+		TEST_BEGIN(21); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign src vmid=0x3e", &c);   TEST_END(c.x[0] != 0);
+	}
 
-	*(u32 *)(va + 0x100) = 0x2d;
-	*(u32 *)(va + 0x200) = 0x31;
-	TEST_BEGIN(22); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign src=0x2d dst=0x31", &c); TEST_END(c.x[0] != 0);
+	if (want(22)) {
+		*(u32 *)(va + 0x100) = 0x2d;
+		*(u32 *)(va + 0x200) = 0x31;
+		TEST_BEGIN(22); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign src=0x2d dst=0x31", &c); TEST_END(c.x[0] != 0);
+	}
 
-	*(u32 *)(va + 0x100) = 3;
-	*(u32 *)(va + 0x200) = 3;
-	TEST_BEGIN(23); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign src=3 dst=3", &c);     TEST_END(c.x[0] != 0);
+	if (want(23)) {
+		*(u32 *)(va + 0x100) = 3;
+		*(u32 *)(va + 0x200) = 3;
+		TEST_BEGIN(23); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 0);  dump("assign src=3 dst=3", &c);     TEST_END(c.x[0] != 0);
+	}
 
-	TEST_BEGIN(24); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 1);  dump("assign x7=1", &c);             TEST_END(c.x[0] != 0);
+	if (want(24)) {
+		*(u32 *)(va + 0x100) = 3;
+		*(u32 *)(va + 0x200) = 3;
+		TEST_BEGIN(24); assign_neg_call(&c, sg, 16, src, 4, dst, 24, 1);  dump("assign x7=1", &c);             TEST_END(c.x[0] != 0);
+	}
 
 	__free_page(pg);
-	EL2T("--- phase2-A done ---");
+	if (test_id == 0) EL2T("--- phase2-A done ---");
 }
 
 static int __init el2test_init(void)
 {
-	EL2T("module load start (linux %u.%u.%u)",
+	EL2T("module load start (linux %u.%u.%u test_id=%d)",
 	     (LINUX_VERSION_CODE >> 16) & 0xff, (LINUX_VERSION_CODE >> 8) & 0xff,
-	     LINUX_VERSION_CODE & 0xff);
+	     LINUX_VERSION_CODE & 0xff, test_id);
+	if (test_id < 0 || test_id > 24) {
+		EL2T("invalid test_id=%d", test_id);
+		return -EINVAL;
+	}
 	state_init();
-	phase1_smoke();
-	phase2_assign_negative();
-	state_paint(PH_DONE, 0xff);
-	EL2T("module load end");
-	return 0;
+	if (test_id == 0) {
+		phase1_smoke();
+		phase2_assign_negative();
+		state_paint(PH_DONE, 0xff);
+		EL2T("module load end (test_id=0)");
+		return 0;
+	}
+	if (test_id <= 13)
+		phase1_smoke();
+	else
+		phase2_assign_negative();
+	state_paint(PH_DONE, test_id);
+	EL2T("module load end (test_id=%d) rc=-EAGAIN", test_id);
+	/* Return an error so the kernel unloads us; initramfs reloads for the next test. */
+	return -EAGAIN;
 }
 
 static void __exit el2test_exit(void)
