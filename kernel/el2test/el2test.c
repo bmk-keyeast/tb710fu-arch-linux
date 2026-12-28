@@ -21,6 +21,7 @@
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/version.h>
 #include <linux/mm.h>
 #include <linux/gfp.h>
 #include <linux/io.h>
@@ -54,7 +55,6 @@ module_param(fb_stride, uint, 0444);
 enum { PH_INIT = 0, PH_PRE, PH_OK, PH_BAD, PH_DONE };
 
 static u32 *fb_base;
-static int state_inited;
 
 static void fb_fill(int x, int y, int w, int h, u32 color)
 {
@@ -97,7 +97,6 @@ static void state_paint(int phase, int id)
 	for (i = 0; i < 8; i++)
 		fb_fill(i * 128, 16, 128, 64,
 			(id & (1 << i)) ? C_WHITE : C_BLACK);
-	state_inited = 1;
 }
 
 static void state_init(void)
