@@ -1,0 +1,70 @@
+# Build the tb710fu locked kernel (same as kernel.yml) + the el2test EL2-probe module,
+# and upload Image / DTB / el2test.ko for the slot-B EL2 test boot set.
+name: el2test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [el2test-build]
+    paths:
+      - 'kernel/el2test/**'
+      - '.github/workflows/el2test.yml'
+
+env:
+  ARMADA_SHA: 5c4454f23cd72b05267645da4459b7af70e24f03
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev dwarves \
+            zstd xz-utils cpio patch curl python3 kmod ccache git device-tree-compiler
+
+      - name: ArmadaOS kernel tree + our overlay
+        run: |
+          git init -q armada
+          git -C armada fetch -q --depth 1 https://github.com/ArmadaOS-Freedom/armadaos-freedom.git "$ARMADA_SHA"
+          git -C armada checkout -q FETCH_HEAD
+          cp -r kernel/armada-overlay/tb710fu-locked armada/packages/kernel/overlays/
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ env.ARMADA_SHA }}-${{ hashFiles('kernel/**') }}
+          restore-keys: ccache-${{ env.ARMADA_SHA }}-
+
+      - name: Build kernel
+        working-directory: armada/packages/kernel
+        env:
+          KERNEL_OVERLAYS: tb710fu-locked
+        run: |
+          export CCACHE_DIR="$HOME/.ccache"
+          WORK_DIR="$RUNNER_TEMP/kb" OUT_DIR="$RUNNER_TEMP/kout" bash scripts/build-kernel.sh
+
+      - name: Build el2test module and stage artifacts
+        run: |
+          stage=$(ls -d "$RUNNER_TEMP"/kb/staging-*)
+          kver=${stage##*/staging-}
+          src=$(ls -d "$RUNNER_TEMP"/kb/linux-*/ | head -1)
+          echo "kver=$kver src=$src"
+          make -C "$src" M="$PWD/kernel/el2test" W=1 modules
+          mkdir -p "$RUNNER_TEMP/out"
+          cp kernel/el2test/el2test.ko "$RUNNER_TEMP/out/el2test.ko"
+          cp "$stage/lib/modules/$kver/vmlinuz" "$RUNNER_TEMP/out/Image"
+          cp "$stage/lib/modules/$kver/dtb/qcom/sm8650-lenovo-tb710fu-locked.dtb" "$RUNNER_TEMP/out/tb710fu.dtb"
+          echo "$kver" > "$RUNNER_TEMP/out/KVER"
+          ls -l "$RUNNER_TEMP/out"
+          modinfo "$RUNNER_TEMP/out/el2test.ko" | head -20
+          sha256sum "$RUNNER_TEMP/out/"* | tee "$RUNNER_TEMP/out/SHA256SUMS"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: el2test-build
+          path: ${{ runner.temp }}/out/*
+          retention-days: 30
