@@ -22,11 +22,12 @@
  * test_id=0 (default): run all tests in one module load (original behaviour).
  * test_id=1..96      : run only that test; module init returns -EAGAIN at the end so the
  *                      module is auto-unloaded and the initramfs can insmod the next id.
- *                      (set N: qhee_hyp_assign 0x42000c16 deep follow-up of set M.
- *                       T1 fresh sweep, T2..20 3->allowed matrix/ABI/EL2 ptrs,
- *                       T21..36 region ownership probes, T37..48 multi-SG rollback,
- *                       T49..56 shapes, T57..69 -12 isolation, T70..77 TOCTOU races,
- *                       T78..84 state-machine concurrency, T85..96 arg probes/finals.)
+ *                      (set O: leak-safe qhee_hyp_assign follow-up of set N.
+ *                       T1 leak-free SMC survival, T2..20 3->allowed transfers/perms/
+ *                       combos/edge/EL2 PA probes, T21..36 region ownership probes,
+ *                       T37..48 multi-SG rollback, T49..56 shapes, T57..68 survival,
+ *                       T69 post, T70..77 TOCTOU, T78..84 concurrency, T85 leak measure,
+ *                       T86..96 locked-state / fast-SMC probes.)
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -314,61 +315,61 @@ static void dump(const char *what, struct xregs *c)
                             EL2T("T%02d %s", g_id, (ok) ? "PASS" : "UNEXPECTED"); \
                             dsb(sy); } while (0)
 
-/* ============================ set N tests ======================================= */
+/* ============================ set O tests ======================================= */
 /*
- * Set N: deep follow-up of set M results (see live/setN_plan.md).
+ * Set O: leak-safe follow-up of set N (see live/setN/analysis.md, live/setO_plan.md).
  *
- * EL2 recap (hypvm 18.5.10.114, qhee_hyp_assign.c):
- *  - handler 0x800adf2c: x0=sg_pa, w1=sg_len, x2=src_pa, w3=src_len,
- *    x4=dst_pa, w5=dst_len, x6=0, x7=out
- *  - prevalidation 0x80048e60 (state 0x8024aa54):
- *      w27=src has allowed VMID (mask 0x24f6200000000000 = {2d,31,32,34,35,36,37,3a,3d})
- *      w10=dst has allowed, w8=src has 3 (HLOS), w9=dst has 3
- *      !(w10|w27) -> 1 ; (w10&&w27) -> 0 ; !(w8|w9) -> 0 ; SG 4K aligned & sg_len<0x210
- *      state==4 -> (w27 && w9)
- *      state==1/2 : if w27 -> qhee mailbox 0x80047c10 inside prevalidation (state stays 1)
- *                   if !w27 -> store globals, return 1 (outer: state=3, qhee, replay 3->4)
- *  - handler w27==0 path: deep validators 0x800b21f8/0x800b9484/0x800afbf4/0x800b9700
- *  - set M: src=allowed->dst=3 rejected by qhee (x1=0x10000018);
- *           src=3->dst=allowed returns 0 (state 3->0 after qhee reply 0)
+ * Set N showed: 0x42000c08 arginfo=4 leaks a qhee proxy context; after 2 leaks
+ * every SMC returns -12 (0x8004e898, status 31 = no free ctx in state 1) until reboot.
+ * So set O avoids 0x0c08 / 0x1907 in the main blocks and never does the 46-SMC sweep.
  *
- * Set N: every test starts and ends with a health SMC (0x42000403 arginfo 2).
- *  T1        fresh-boot 46-SMC sweep
- *  T2-T20    src=3 -> dst=allowed deep matrix, ownership persistence, ABI, EL2 ptrs
- *  T21-T36   ownership probing of reserved memory regions by allowed VMIDs
- *  T37-T48   multi-SG partial-failure / rollback tests
- *  T49-T56   shape/limit tests in src=3 -> dst=allowed direction
- *  T57-T68   T95 (-12) isolation probes, 0x1907 last (prime suspect)
- *  T69       sweep after probes
- *  T70-T77   TOCTOU races on src/dst/ext arrays between phase1 and replay
+ *  T1        leak-free SMC survival + health
+ *  T2-T10    src=3 -> each allowed VMID: transfer, revert, repeat (fresh page per test)
+ *  T11       perm matrix (fresh page per call)
+ *  T12       dst VMID x perm (fresh page per call)
+ *  T13-T14   multi-dst / multi-src combos (fresh page per combo)
+ *  T15-T16   edge dst / edge src VMIDs (fresh page per call)
+ *  T17-T20   EL2 PA probes: sg_pa / src_pa / dst_pa / ext_pa = hyp/state addresses
+ *  T21-T36   reserved-memory region x allowed VMID ownership probes (+revert attempt)
+ *  T37-T48   multi-SG partial failure / rollback ownership probes
+ *  T49-T56   shape/limit tests in src=3 -> dst=2d direction
+ *  T57-T68   per-SMC survival (health after each), 0x1907 last (T68)
+ *  T69       post-probe transfer test
+ *  T70-T77   TOCTOU races (src/dst/ext flipper)
  *  T78-T84   state-machine concurrency (2-4 threads)
- *  T85-T96   extra arg probes / finals
+ *  T85       leak measurement: 0x0c08 x1 -> health -> 0c16 -> 0x0c08 x2 -> health
+ *  T86-T96   locked-state probes: normal vs fast (bit31) SMC, HVC, error codes
  */
 #include <linux/kthread.h>
 #include <linux/sched.h>
 
+#define NPAGES 16
+
 struct assign_fx {
-	struct page *pg_sg, *pg_src, *pg_dst, *pg_mem, *pg_ext;
-	struct page *pg_mem2, *pg_mem3, *pg_mem4;
+	struct page *pg_sg, *pg_src, *pg_dst, *pg_ext;
+	struct page *pg_mem[NPAGES];
 	u8 *sg, *src, *dst;
 	u64 *ext;
-	u64 sgpa, srcpa, dstpa, mempa, extpa, mempa2, mempa3, mempa4;
+	u64 sgpa, srcpa, dstpa, extpa;
+	u64 mempa[NPAGES];
 };
 
 static int assign_setup(struct assign_fx *f)
 {
+	int i;
+
 	memset(f, 0, sizeof(*f));
 	f->pg_sg = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	f->pg_src = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	f->pg_dst = alloc_page(GFP_KERNEL | __GFP_ZERO);
-	f->pg_mem = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	f->pg_ext = alloc_page(GFP_KERNEL | __GFP_ZERO);
-	f->pg_mem2 = alloc_page(GFP_KERNEL | __GFP_ZERO);
-	f->pg_mem3 = alloc_page(GFP_KERNEL | __GFP_ZERO);
-	f->pg_mem4 = alloc_page(GFP_KERNEL | __GFP_ZERO);
-	if (!f->pg_sg || !f->pg_src || !f->pg_dst || !f->pg_mem || !f->pg_ext ||
-	    !f->pg_mem2 || !f->pg_mem3 || !f->pg_mem4)
+	if (!f->pg_sg || !f->pg_src || !f->pg_dst || !f->pg_ext)
 		return -ENOMEM;
+	for (i = 0; i < NPAGES; i++) {
+		f->pg_mem[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!f->pg_mem[i])
+			return -ENOMEM;
+	}
 	f->sg = page_address(f->pg_sg);
 	f->src = page_address(f->pg_src);
 	f->dst = page_address(f->pg_dst);
@@ -376,11 +377,9 @@ static int assign_setup(struct assign_fx *f)
 	f->sgpa = virt_to_phys(f->sg);
 	f->srcpa = virt_to_phys(f->src);
 	f->dstpa = virt_to_phys(f->dst);
-	f->mempa = virt_to_phys(page_address(f->pg_mem));
 	f->extpa = virt_to_phys(f->ext);
-	f->mempa2 = virt_to_phys(page_address(f->pg_mem2));
-	f->mempa3 = virt_to_phys(page_address(f->pg_mem3));
-	f->mempa4 = virt_to_phys(page_address(f->pg_mem4));
+	for (i = 0; i < NPAGES; i++)
+		f->mempa[i] = virt_to_phys(page_address(f->pg_mem[i]));
 	return 0;
 }
 
@@ -390,7 +389,7 @@ static void assign_reset(struct assign_fx *f)
 	memset(f->src, 0, PAGE_SIZE);
 	memset(f->dst, 0, PAGE_SIZE);
 	memset(f->ext, 0, PAGE_SIZE);
-	*(u64 *)(f->sg + 0) = f->mempa;
+	*(u64 *)(f->sg + 0) = f->mempa[0];
 	*(u64 *)(f->sg + 8) = 0x1000;
 	*(u32 *)(f->src + 0) = 0x2d;
 	*(u32 *)(f->dst + 0) = 3;
@@ -438,6 +437,36 @@ static void one_smc(const char *what, u64 fid, u64 arginfo, u64 a2, u64 a3,
 	     c.x[0], c.x[1], c.x[2], c.x[3]);
 }
 
+/* generic direction call on page p: srcv -> dstv, perm */
+static void dir1(struct assign_fx *f, struct xregs *c, const char *what, int p,
+		 u32 srcv, u32 dstv, u32 perm)
+{
+	assign_reset(f);
+	*(u64 *)(f->sg + 0) = f->mempa[p];
+	*(u32 *)(f->src + 0) = srcv;
+	*(u32 *)(f->dst + 0) = dstv;
+	*(u32 *)(f->dst + 4) = perm;
+	assign_call(c, f, f->sgpa, 16, f->srcpa, 4, f->dstpa, 24);
+	EL2T("T%02d %s -> x0=%llx x1=%llx", g_id, what, c->x[0], c->x[1]);
+}
+
+/* fast SMC (bit31) variant of dir1 */
+static void fast_dir(struct assign_fx *f, struct xregs *c, const char *what, int p,
+		     u32 srcv, u32 dstv, u32 perm)
+{
+	assign_reset(f);
+	*(u64 *)(f->sg + 0) = f->mempa[p];
+	*(u32 *)(f->src + 0) = srcv;
+	*(u32 *)(f->dst + 0) = dstv;
+	*(u32 *)(f->dst + 4) = perm;
+	f->ext[0] = 4;
+	f->ext[1] = f->dstpa;
+	f->ext[2] = 24;
+	f->ext[3] = 0;
+	do_smc(c, 0xC2000c16ULL, 0x1117, f->sgpa, 16, f->srcpa, f->extpa, 0, 0);
+	EL2T("T%02d %s -> x0=%llx x1=%llx", g_id, what, c->x[0], c->x[1]);
+}
+
 /* src=3 -> dst=dstv, perm=p */
 static void s3d(struct assign_fx *f, u32 dstv, u32 perm)
 {
@@ -447,64 +476,19 @@ static void s3d(struct assign_fx *f, u32 dstv, u32 perm)
 	*(u32 *)(f->dst + 4) = perm;
 }
 
-/* src=srcv -> dst=3, perm=7 */
-static void svd3(struct assign_fx *f, u32 srcv)
-{
-	assign_reset(f);
-	*(u32 *)(f->src + 0) = srcv;
-	*(u32 *)(f->dst + 0) = 3;
-	*(u32 *)(f->dst + 4) = 7;
-}
-
-struct smc_ent { u32 id; u32 arginfo; };
-static const struct smc_ent smc_tab[] = {
-	{ 0x02000403, 0x2 }, { 0x02000601, 0x1 }, { 0x32000105, 0x22 }, { 0x32000106, 0x22 },
-	{ 0x02000c1f, 0x1 }, { 0x02000c17, 0x225 }, { 0x02000c0f, 0x1 }, { 0x02000c19, 0x5 },
-	{ 0x02000a02, 0x22 }, { 0x02001504, 0x0 }, { 0x0200090b, 0x13 }, { 0x02000c26, 0x22 },
-	{ 0x02001507, 0x1 }, { 0x02001506, 0x22200a }, { 0x02000c18, 0x84 }, { 0x02000c08, 0x4 },
-	{ 0x02002201, 0x4 }, { 0x02000c16, 0x1117 }, { 0x02000c1a, 0x115 }, { 0x02000c1e, 0x4 },
-	{ 0x02000c1c, 0x0 }, { 0x02000c1d, 0x1 }, { 0x02001901, 0x43 }, { 0x02001902, 0x22 },
-	{ 0x02001904, 0x0 }, { 0x02001906, 0x1 }, { 0x02001907, 0x2 }, { 0x02001903, 0x23 },
-	{ 0x02001909, 0x224 }, { 0x02001905, 0x0 }, { 0x02000201, 0x82 }, { 0x02000205, 0x1 },
-	{ 0x02000202, 0x3 }, { 0x02000206, 0x1 }, { 0x02000207, 0x1 }, { 0x02000208, 0x1 },
-	{ 0x0200010a, 0x2 }, { 0x0200021c, 0x1 }, { 0x02001801, 0x0 }, { 0x02001802, 0x2 },
-	{ 0x02001803, 0x3 }, { 0x02001805, 0x2 }, { 0x02001806, 0x2 }, { 0x02001807, 0x2 },
-	{ 0x02001808, 0x2 }, { 0x02001809, 0x2 },
-};
-
-static const struct smc_ent probe_tab[] = {
-	{ 0x02000c1d, 0x1 }, { 0x02000c1e, 0x4 }, { 0x02000c1a, 0x115 }, { 0x02000403, 0x2 },
-	{ 0x02000601, 0x1 }, { 0x02001504, 0x0 }, { 0x02000c08, 0x4 }, { 0x02000c18, 0x84 },
-	{ 0x02001802, 0x2 }, { 0x02001803, 0x3 }, { 0x02001809, 0x2 }, { 0x02001906, 0x1 },
-	{ 0x02001901, 0x43 }, { 0x02001907, 0x2 },
-};
-
-static void sweep46(struct assign_fx *f)
-{
-	struct xregs c;
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(smc_tab); i++) {
-		do_smc(&c, 0x40000000ULL | smc_tab[i].id, smc_tab[i].arginfo,
-		       0, 0, 0, f->extpa, 0, 0);
-		EL2T("T%02d S 0x%08x -> x0=%llx x1=%llx", g_id, smc_tab[i].id,
-		     c.x[0], c.x[1]);
-	}
-}
-
-/* ============================ phase N1 (T1..T20) =============================== */
-static void phaseN1(void)
+/* ============================ phase O1 (T1..T20) =============================== */
+static void phaseO1(void)
 {
 	struct assign_fx f;
 	struct xregs c;
 	unsigned int i;
 	char nm[48];
-	static const u32 dsts[] = { 0x31, 0x32, 0x34, 0x35, 0x36, 0x37, 0x3a, 0x3d };
-	static const u32 perms[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-	static const u32 xperm[] = { 8, 0x10, 0x80, 0xff, 0xffffffff, 0x10000, 0x1000000 };
-	static const u32 edge_dst[] = { 0, 1, 2, 4, 5, 6, 7, 0x3e };
-	static const u32 edge_dst2[] = { 0x3f, 0x40, 0x41, 0x2a, 0x2b, 0x3b, 0x3c };
-	static const u32 edge_src[] = { 0, 1, 2, 4, 7, 0x3e, 0x3f, 0x40 };
+	static const u32 allowv[9] = { 0x2d, 0x31, 0x32, 0x34, 0x35, 0x36, 0x37, 0x3a, 0x3d };
+	static const u32 perms[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 0xff, 0x10000, 0x1000000 };
+	static const u32 dstpm[12][2] = {
+		{ 0x2d, 7 }, { 0x31, 7 }, { 0x2a, 7 }, { 0x32, 7 }, { 0x36, 7 }, { 0x37, 7 },
+		{ 0x31, 4 }, { 0x31, 0xff }, { 0x31, 0 }, { 0x2a, 4 }, { 0x3a, 7 }, { 0x3d, 7 }
+	};
 	static const u32 dcomb[8][2] = {
 		{ 0x2d, 0 }, { 0x2d, 0x2d }, { 0x2d, 0x31 }, { 0x2d, 3 },
 		{ 3, 0x2d }, { 3, 0 }, { 3, 0x31 }, { 0x31, 0x32 }
@@ -516,6 +500,12 @@ static void phaseN1(void)
 	};
 	static const int sn[8] = { 1, 2, 2, 2, 1, 2, 2, 2 };
 	static const int sdst3[8] = { 0, 0, 0, 0, 0, 0, 0, 1 };
+	static const u32 edge_dst[15] = { 0, 1, 2, 4, 5, 6, 7, 0x3e, 0x3f, 0x40, 0x41, 0x2a, 0x2b, 0x3b, 0x3c };
+	static const u32 edge_src[13] = { 0, 1, 2, 4, 7, 0x3e, 0x3f, 0x40, 0x2d, 0x31, 0x3a, 0x3d, 0x2b };
+	static const u64 sgpa_tab[6] = { 0x80000000ULL, 0x8024aa54ULL, 0x80249e88ULL, 0x8024aa5cULL, 0x800adf2cULL, 0xfffff000ULL };
+	static const u64 srcpa_tab[8] = { 0x80000000ULL, 0x8024aa54ULL, 0x80249e88ULL, 0x80249e90ULL, 0x8024aa5cULL, 0x80232000ULL, 0x80249e98ULL, 0x0ULL };
+	static const u64 dstpa_tab[6] = { 0x80000000ULL, 0x8024aa54ULL, 0x80249e88ULL, 0x0ULL, 0x1000ULL, 0xfffff000ULL };
+	static const u64 extpa_tab[6] = { 0x80000000ULL, 0x8024aa54ULL, 0x80249e88ULL, 0x0ULL, 0x1000ULL, 0xfffff000ULL };
 
 	if (test_id && (test_id < 1 || test_id > 20))
 		return;
@@ -525,101 +515,96 @@ static void phaseN1(void)
 	}
 
 	if (want(1)) {
+		static const struct { u32 id; u32 arg; } safe[] = {
+			{ 0x0403, 2 }, { 0x0601, 1 }, { 0x0c1c, 0 }, { 0x0c1d, 1 },
+			{ 0x0c1e, 4 }, { 0x1504, 0 }, { 0x1802, 2 }, { 0x1803, 3 },
+		};
 		TEST_BEGIN(1);
 		health("A");
-		sweep46(&f);
-		health("B");
-		TEST_END(1);
-	}
-	if (want(2)) {
-		TEST_BEGIN(2);
-		health("A");
-		assign_reset(&f); *(u32 *)(f.src + 0) = 0x2d; *(u32 *)(f.dst + 0) = 3;
-		acall(&c, &f, "base 2d->3", 16, 4, 24);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		acall(&c, &f, "a 3->2d", 16, 4, 24);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		acall(&c, &f, "b 3->2d again", 16, 4, 24);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 0x2d; *(u32 *)(f.dst + 0) = 3;
-		acall(&c, &f, "c probe 2d->3", 16, 4, 24);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		acall(&c, &f, "d 3->2d after", 16, 4, 24);
-		health("B");
-		TEST_END(1);
-	}
-	if (want(3)) {
-		TEST_BEGIN(3);
-		health("A");
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		acall(&c, &f, "a 3->2d", 16, 4, 24);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 0x2d; *(u32 *)(f.dst + 0) = 3;
-		acall(&c, &f, "b 2d->3", 16, 4, 24);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		acall(&c, &f, "c 3->2d", 16, 4, 24);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 0x2d; *(u32 *)(f.dst + 0) = 3;
-		acall(&c, &f, "d 2d->3", 16, 4, 24);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 3;
-		acall(&c, &f, "e 3->3", 16, 4, 24);
-		health("B");
-		TEST_END(1);
-	}
-	if (want(4)) {
-		TEST_BEGIN(4);
-		health("A");
-		for (i = 0; i < 8; i++) {
-			s3d(&f, dsts[i], 7);
-			snprintf(nm, sizeof nm, "3->%x", dsts[i]);
-			acall(&c, &f, nm, 16, 4, 24);
+		for (i = 0; i < ARRAY_SIZE(safe); i++) {
+			do_smc(&c, 0x40000000ULL | safe[i].id, safe[i].arg, 0, 0, 0, f.extpa, 0, 0);
+			EL2T("T%02d safe %x a=%x -> x0=%llx x1=%llx", g_id, safe[i].id,
+			     safe[i].arg, c.x[0], c.x[1]);
+			health("S");
 		}
+		one_smc("0403 a2 x5=extpa", 0x42000403, 2, 0, 0, 0, f.extpa);
 		health("B");
 		TEST_END(1);
 	}
-	if (want(5)) {
-		TEST_BEGIN(5);
+	for (i = 0; i < 9; i++) {
+		int id = 2 + (int)i;
+		u32 v = allowv[i];
+
+		if (!want(id))
+			continue;
+		TEST_BEGIN(id);
 		health("A");
-		for (i = 0; i < 8; i++) {
-			s3d(&f, 0x2d, perms[i]);
-			snprintf(nm, sizeof nm, "3->2d p=%u", perms[i]);
-			acall(&c, &f, nm, 16, 4, 24);
-		}
-		health("B");
-		TEST_END(1);
-	}
-	if (want(6)) {
-		TEST_BEGIN(6);
-		health("A");
-		for (i = 0; i < 7; i++) {
-			s3d(&f, 0x2d, xperm[i]);
-			if (xperm[i] == 0xff) {
-				*(u64 *)(f.dst + 8) = 0xdeadbeefcafebabeULL;
-				*(u64 *)(f.dst + 16) = 0x1122334455667788ULL;
+		snprintf(nm, sizeof nm, "3->%x p7", v);
+		dir1(&f, &c, nm, 0, 3, v, 7);
+		if (c.x[0] == 0) {
+			snprintf(nm, sizeof nm, "%x->3 revert", v);
+			dir1(&f, &c, nm, 0, v, 3, 7);
+			if (c.x[0] == 0) {
+				snprintf(nm, sizeof nm, "3->%x again", v);
+				dir1(&f, &c, nm, 0, 3, v, 7);
 			}
-			snprintf(nm, sizeof nm, "3->2d px=%x", xperm[i]);
-			acall(&c, &f, nm, 16, 4, 24);
 		}
 		health("B");
 		TEST_END(1);
 	}
-	if (want(7)) {
-		TEST_BEGIN(7);
+	if (want(11)) {
+		TEST_BEGIN(11);
+		health("A");
+		for (i = 0; i < 12; i++) {
+			snprintf(nm, sizeof nm, "p%u 3->2d", perms[i]);
+			dir1(&f, &c, nm, (int)i, 3, 0x2d, perms[i]);
+			if (c.x[0] == 0) {
+				snprintf(nm, sizeof nm, "p%u 2d->3 revert", perms[i]);
+				dir1(&f, &c, nm, (int)i, 0x2d, 3, 7);
+			}
+		}
+		health("B");
+		TEST_END(1);
+	}
+	if (want(12)) {
+		TEST_BEGIN(12);
+		health("A");
+		for (i = 0; i < 12; i++) {
+			snprintf(nm, sizeof nm, "3->%x p=%u", dstpm[i][0], dstpm[i][1]);
+			dir1(&f, &c, nm, (int)i, 3, dstpm[i][0], dstpm[i][1]);
+			if (c.x[0] == 0) {
+				snprintf(nm, sizeof nm, "revert %x->3", dstpm[i][0]);
+				dir1(&f, &c, nm, (int)i, dstpm[i][0], 3, 7);
+			}
+		}
+		health("B");
+		TEST_END(1);
+	}
+	if (want(13)) {
+		TEST_BEGIN(13);
 		health("A");
 		for (i = 0; i < 8; i++) {
 			int k;
-			s3d(&f, 0x2d, 7);
+			assign_reset(&f);
+			*(u64 *)(f.sg + 0) = f.mempa[i];
+			*(u32 *)(f.src + 0) = 3;
 			for (k = 0; k < dn[i]; k++)
 				put_dst(&f, k, dcomb[i][k], 7);
-			snprintf(nm, sizeof nm, "dst[%x,%x]", dcomb[i][0], dcomb[i][1]);
+			snprintf(nm, sizeof nm, "dst[%x,%x]", dcomb[i][0],
+				 dcomb[i][1]);
 			acall(&c, &f, nm, 16, 4, 24 * dn[i]);
 		}
 		health("B");
 		TEST_END(1);
 	}
-	if (want(8)) {
-		TEST_BEGIN(8);
+	if (want(14)) {
+		TEST_BEGIN(14);
 		health("A");
 		for (i = 0; i < 8; i++) {
 			int k;
-			s3d(&f, sdst3[i] ? 3 : 0x2d, 7);
+			assign_reset(&f);
+			*(u64 *)(f.sg + 0) = f.mempa[i];
+			*(u32 *)(f.dst + 0) = sdst3[i] ? 3 : 0x2d;
 			for (k = 0; k < sn[i]; k++)
 				*(u32 *)(f.src + k * 4) = scomb[i][k];
 			snprintf(nm, sizeof nm, "src[%x,%x]->%x", scomb[i][0],
@@ -629,116 +614,22 @@ static void phaseN1(void)
 		health("B");
 		TEST_END(1);
 	}
-	if (want(9)) {
-		TEST_BEGIN(9);
-		health("A");
-		for (i = 0; i < 8; i++) {
-			s3d(&f, edge_dst[i], 7);
-			snprintf(nm, sizeof nm, "3->%x", edge_dst[i]);
-			acall(&c, &f, nm, 16, 4, 24);
-		}
-		health("B");
-		TEST_END(1);
-	}
-	if (want(10)) {
-		TEST_BEGIN(10);
-		health("A");
-		for (i = 0; i < 7; i++) {
-			s3d(&f, edge_dst2[i], 7);
-			snprintf(nm, sizeof nm, "3->%x", edge_dst2[i]);
-			acall(&c, &f, nm, 16, 4, 24);
-		}
-		health("B");
-		TEST_END(1);
-	}
-	if (want(11)) {
-		TEST_BEGIN(11);
-		health("A");
-		for (i = 0; i < 8; i++) {
-			svd3(&f, edge_src[i]);
-			snprintf(nm, sizeof nm, "%x->3", edge_src[i]);
-			acall(&c, &f, nm, 16, 4, 24);
-		}
-		health("B");
-		TEST_END(1);
-	}
-	if (want(12)) {
-		TEST_BEGIN(12);
-		health("A");
-		for (i = 0; i < 10; i++) {
-			s3d(&f, 0x2d, 7);
-			acall(&c, &f, "3->2d loop", 16, 4, 24);
-		}
-		health("B");
-		TEST_END(1);
-	}
-	if (want(13)) {
-		TEST_BEGIN(13);
-		health("A");
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		f.ext[0] = 4; f.ext[1] = f.dstpa; f.ext[2] = 24; f.ext[3] = 1;
-		do_smc(&c, 0x42000c16, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d x6=1 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		put_dst(&f, 1, 0x40, 7);
-		acall(&c, &f, "dst[2d,40]", 16, 4, 48);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.src + 4) = 0;
-		*(u32 *)(f.dst + 0) = 0x2d;
-		acall(&c, &f, "src[3,0] len8", 16, 8, 24);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.src + 4) = 0x2d;
-		*(u32 *)(f.dst + 0) = 0x2d;
-		acall(&c, &f, "src[3,2d]->2d len8", 16, 8, 24);
-		health("B");
-		TEST_END(1);
-	}
-	if (want(14)) {
-		TEST_BEGIN(14);
-		health("A");
-		s3d(&f, 0x2d, 7);
-		f.ext[0] = 4; f.ext[1] = f.dstpa; f.ext[2] = 24; f.ext[3] = 0;
-		do_smc(&c, 0x42000c16, 0x2117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d arginfo=2117 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x42000c16, 0x1116, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d arginfo=1116 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x42000c16, 0x1110, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d arginfo=1110 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x42000c16, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 1, 0);
-		EL2T("T%02d x6=1(reg) -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x42000c16, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 0, 1);
-		EL2T("T%02d x7=1(reg) -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		health("B");
-		TEST_END(1);
-	}
 	if (want(15)) {
 		TEST_BEGIN(15);
 		health("A");
-		s3d(&f, 0x2d, 7);
-		f.ext[0] = 4; f.ext[1] = f.dstpa; f.ext[2] = 24; f.ext[3] = 0;
-		do_smc(&c, 0x43000c16, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d fid=43000c16 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x44000c16, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d fid=44000c16 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x02000c16, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d fid=02000c16(32) -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0xC2000c16, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d fid=C2000c16(fast) -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		one_smc("0c17(225)", 0x42000c17, 0x225, 0, 0, 0, f.extpa);
-		one_smc("0c19(5)", 0x42000c19, 5, 0, 0, 0, f.extpa);
+		for (i = 0; i < 15; i++) {
+			snprintf(nm, sizeof nm, "3->%x", edge_dst[i]);
+			dir1(&f, &c, nm, (int)i, 3, edge_dst[i], 7);
+		}
 		health("B");
 		TEST_END(1);
 	}
 	if (want(16)) {
-		static const struct smc_ent t16[] = {
-			{ 0x42000c0f, 0x1 }, { 0x42000c17, 0x225 }, { 0x42000c19, 0x5 },
-			{ 0x42000c26, 0x22 }, { 0x42000c1a, 0x115 }, { 0x42000c1e, 0x4 },
-			{ 0x42000c1c, 0x0 }, { 0x42000c1d, 0x1 },
-		};
 		TEST_BEGIN(16);
 		health("A");
-		for (i = 0; i < ARRAY_SIZE(t16); i++) {
-			do_smc(&c, t16[i].id, t16[i].arginfo, 0, 0, 0, f.extpa, 0, 0);
-			EL2T("T%02d fid=%x a=%x -> x0=%llx x1=%llx", g_id, t16[i].id,
-			     t16[i].arginfo, c.x[0], c.x[1]);
+		for (i = 0; i < 13; i++) {
+			snprintf(nm, sizeof nm, "%x->2d", edge_src[i]);
+			dir1(&f, &c, nm, (int)i, edge_src[i], 0x2d, 7);
 		}
 		health("B");
 		TEST_END(1);
@@ -746,11 +637,10 @@ static void phaseN1(void)
 	if (want(17)) {
 		TEST_BEGIN(17);
 		health("A");
-		for (i = 0; i < ARRAY_SIZE(probe_tab); i++) {
-			do_smc(&c, 0x40000000ULL | probe_tab[i].id, probe_tab[i].arginfo,
-			       0, 0, 0, f.extpa, 0, 0);
-			EL2T("T%02d P %x a=%x -> x0=%llx x1=%llx", g_id, probe_tab[i].id,
-			     probe_tab[i].arginfo, c.x[0], c.x[1]);
+		s3d(&f, 0x2d, 7);
+		for (i = 0; i < 6; i++) {
+			assign_call(&c, &f, sgpa_tab[i], 16, f.srcpa, 4, f.dstpa, 24);
+			EL2T("T%02d sgpa=%llx -> x0=%llx x1=%llx", g_id, sgpa_tab[i], c.x[0], c.x[1]);
 		}
 		health("B");
 		TEST_END(1);
@@ -758,39 +648,39 @@ static void phaseN1(void)
 	if (want(18)) {
 		TEST_BEGIN(18);
 		health("A");
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		assign_call(&c, &f, 0x80000000ULL, 16, f.srcpa, 4, f.dstpa, 24);
-		EL2T("T%02d sgpa=hyp -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		s3d(&f, 0x2d, 7);
+		for (i = 0; i < 8; i++) {
+			assign_call(&c, &f, f.sgpa, 16, srcpa_tab[i], 4, f.dstpa, 24);
+			EL2T("T%02d srcpa=%llx -> x0=%llx x1=%llx", g_id, srcpa_tab[i], c.x[0], c.x[1]);
+		}
 		health("B");
 		TEST_END(1);
 	}
 	if (want(19)) {
 		TEST_BEGIN(19);
 		health("A");
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		do_smc(&c, 0x42000c16, 0x1117, f.sgpa, 16, f.srcpa, 0x80000000ULL, 0, 0);
-		EL2T("T%02d extpa=hyp -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		s3d(&f, 0x2d, 7);
+		for (i = 0; i < 6; i++) {
+			assign_call(&c, &f, f.sgpa, 16, f.srcpa, 4, dstpa_tab[i], 24);
+			EL2T("T%02d dstpa=%llx -> x0=%llx x1=%llx", g_id, dstpa_tab[i], c.x[0], c.x[1]);
+		}
 		health("B");
 		TEST_END(1);
 	}
 	if (want(20)) {
 		TEST_BEGIN(20);
 		health("A");
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		assign_call(&c, &f, f.sgpa, 16, 0x80000000ULL, 4, f.dstpa, 24);
-		EL2T("T%02d srcpa=hyp -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		assign_call(&c, &f, f.sgpa, 16, f.srcpa, 4, 0x80000000ULL, 24);
-		EL2T("T%02d dstpa=hyp -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		assign_call(&c, &f, f.sgpa, 16, 0x8024aa54ULL, 4, f.dstpa, 24);
-		EL2T("T%02d srcpa=state -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		s3d(&f, 0x2d, 7);
+		for (i = 0; i < 6; i++) {
+			do_smc(&c, 0x42000c16, 0x1117, f.sgpa, 16, f.srcpa, extpa_tab[i], 0, 0);
+			EL2T("T%02d extpa=%llx -> x0=%llx x1=%llx", g_id, extpa_tab[i], c.x[0], c.x[1]);
+		}
 		health("B");
 		TEST_END(1);
 	}
 }
 
-/* ============================ phase N2 (T21..T36) ============================== */
+/* ============================ phase O2 (T21..T36) ============================== */
 static void own_probe(struct assign_fx *f, u64 base, u64 size)
 {
 	static const u32 vm[] = { 0x2d, 0x31, 0x32, 0x34, 0x35, 0x36, 0x37, 0x3a, 0x3d };
@@ -799,18 +689,29 @@ static void own_probe(struct assign_fx *f, u64 base, u64 size)
 
 	for (i = 0; i < 9; i++) {
 		assign_reset(f);
+		*(u64 *)(f->sg + 0) = base;
+		*(u64 *)(f->sg + 8) = size;
 		*(u32 *)(f->src + 0) = vm[i];
 		*(u32 *)(f->dst + 0) = 3;
 		*(u32 *)(f->dst + 4) = 7;
-		*(u64 *)(f->sg + 0) = base;
-		*(u64 *)(f->sg + 8) = size;
 		assign_call(&c, f, f->sgpa, 16, f->srcpa, 4, f->dstpa, 24);
 		EL2T("T%02d R %llx+%llx V=%x -> x0=%llx x1=%llx", g_id, base, size,
 		     vm[i], c.x[0], c.x[1]);
+		if (c.x[0] == 0) {
+			assign_reset(f);
+			*(u64 *)(f->sg + 0) = base;
+			*(u64 *)(f->sg + 8) = size;
+			*(u32 *)(f->src + 0) = 3;
+			*(u32 *)(f->dst + 0) = vm[i];
+			*(u32 *)(f->dst + 4) = 7;
+			assign_call(&c, f, f->sgpa, 16, f->srcpa, 4, f->dstpa, 24);
+			EL2T("T%02d R revert 3->%x %llx -> x0=%llx x1=%llx", g_id,
+			     vm[i], base, c.x[0], c.x[1]);
+		}
 	}
 }
 
-static void phaseN2(void)
+static void phaseO2(void)
 {
 	struct assign_fx f;
 	static const u64 regions[16][2] = {
@@ -852,30 +753,15 @@ static void phaseN2(void)
 	}
 }
 
-/* ============================ phase N3 (T37..T48) ============================== */
-static void mix_reset(struct assign_fx *f, u32 srcv, u32 dstv, u32 perm)
-{
-	assign_reset(f);
-	*(u32 *)(f->src + 0) = srcv;
-	*(u32 *)(f->dst + 0) = dstv;
-	*(u32 *)(f->dst + 4) = perm;
-}
-
-static void sg2(struct assign_fx *f, u64 a0, u64 s0, u64 a1, u64 s1)
-{
-	*(u64 *)(f->sg + 0) = a0;  *(u64 *)(f->sg + 8) = s0;
-	*(u64 *)(f->sg + 16) = a1; *(u64 *)(f->sg + 24) = s1;
-}
-
-static void probeA(struct assign_fx *f, const char *what)
+/* ============================ phase O3 (T37..T48) ============================== */
+static void probe_own(struct assign_fx *f, int p, u32 srcv, u32 dstv, const char *what)
 {
 	struct xregs c;
 
-	mix_reset(f, 0x2d, 3, 7);
-	acall(&c, f, what, 16, 4, 24);
+	dir1(f, &c, what, p, srcv, dstv, 7);
 }
 
-static void phaseN3(void)
+static void phaseO3(void)
 {
 	struct assign_fx f;
 	struct xregs c;
@@ -890,141 +776,156 @@ static void phaseN3(void)
 	if (want(37)) {
 		TEST_BEGIN(37);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7); sg2(&f, f.mempa, 0x1000, 0x80000000ULL, 0x1000);
-		acall(&c, &f, "2sg A+hyp", 32, 4, 24);
-		probeA(&f, "probeA 2d->3");
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = 0x80000000ULL; *(u64 *)(f.sg + 24) = 0x1000;
+		acall(&c, &f, "2sg mem0+hyp", 32, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(38)) {
 		TEST_BEGIN(38);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7); sg2(&f, 0x80000000ULL, 0x1000, f.mempa, 0x1000);
-		acall(&c, &f, "2sg hyp+A", 32, 4, 24);
-		probeA(&f, "probeA 2d->3");
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		*(u64 *)(f.sg + 0) = 0x80000000ULL; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = f.mempa[0]; *(u64 *)(f.sg + 24) = 0x1000;
+		acall(&c, &f, "2sg hyp+mem0", 32, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(39)) {
 		TEST_BEGIN(39);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7);
-		*(u64 *)(f.sg + 0) = f.mempa;  *(u64 *)(f.sg + 8) = 0x1000;
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
 		*(u64 *)(f.sg + 16) = 0x80e00000ULL; *(u64 *)(f.sg + 24) = 0x1000;
-		*(u64 *)(f.sg + 32) = f.mempa2; *(u64 *)(f.sg + 40) = 0x1000;
-		acall(&c, &f, "3sg A+cpusys+B", 48, 4, 24);
-		probeA(&f, "probeA 2d->3");
-		assign_reset(&f); *(u32 *)(f.src + 0) = 0x2d; *(u32 *)(f.dst + 0) = 3;
-		*(u64 *)(f.sg + 0) = f.mempa2; *(u64 *)(f.sg + 8) = 0x1000;
-		acall(&c, &f, "probeB 2d->3", 16, 4, 24);
+		*(u64 *)(f.sg + 32) = f.mempa[1]; *(u64 *)(f.sg + 40) = 0x1000;
+		acall(&c, &f, "3sg mem0+cpusys+mem1", 48, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
+		probe_own(&f, 1, 0x2d, 3, "probe 2d->3 p1");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(40)) {
 		TEST_BEGIN(40);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7); sg2(&f, f.mempa, 0x1000, 0xd8000000ULL, 0x1000);
-		acall(&c, &f, "2sg A+tz", 32, 4, 24);
-		probeA(&f, "probeA 2d->3");
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = 0xd8000000ULL; *(u64 *)(f.sg + 24) = 0x1000;
+		acall(&c, &f, "2sg mem0+tz", 32, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(41)) {
 		TEST_BEGIN(41);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7); sg2(&f, f.mempa, 0x1000, 0xf3800000ULL, 0x1000);
-		acall(&c, &f, "2sg A+trustui", 32, 4, 24);
-		probeA(&f, "probeA 2d->3");
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = 0xf3800000ULL; *(u64 *)(f.sg + 24) = 0x1000;
+		acall(&c, &f, "2sg mem0+trustui", 32, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(42)) {
 		TEST_BEGIN(42);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7); sg2(&f, f.mempa, 0x1000, 0xf7c00000ULL, 0x1000);
-		acall(&c, &f, "2sg A+oem", 32, 4, 24);
-		probeA(&f, "probeA 2d->3");
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = 0xf7c00000ULL; *(u64 *)(f.sg + 24) = 0x1000;
+		acall(&c, &f, "2sg mem0+oem", 32, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(43)) {
 		TEST_BEGIN(43);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7); sg2(&f, f.mempa, 0x1000, 0x80e00000ULL, 0x1000);
-		acall(&c, &f, "2sg A+cpusys", 32, 4, 24);
-		probeA(&f, "probeA 2d->3");
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = 0x80e00000ULL; *(u64 *)(f.sg + 24) = 0x1000;
+		acall(&c, &f, "2sg mem0+cpusys", 32, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(44)) {
 		TEST_BEGIN(44);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7); sg2(&f, f.mempa, 0x1000, 0x80000000ULL, 0x2000);
-		acall(&c, &f, "2sg A+hyp2M", 32, 4, 24);
-		probeA(&f, "probeA 2d->3");
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = 0x80000000ULL; *(u64 *)(f.sg + 24) = 0x2000;
+		acall(&c, &f, "2sg mem0+hyp2M", 32, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(45)) {
 		TEST_BEGIN(45);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 0); sg2(&f, f.mempa, 0x1000, 0x80000000ULL, 0x1000);
-		acall(&c, &f, "2sg A+hyp p0", 32, 4, 24);
-		mix_reset(&f, 3, 0x2d, 3); sg2(&f, f.mempa, 0x1000, 0x80000000ULL, 0x1000);
-		acall(&c, &f, "2sg A+hyp p3", 32, 4, 24);
-		probeA(&f, "probeA 2d->3");
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d; *(u32 *)(f.dst + 4) = 0;
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = 0x80000000ULL; *(u64 *)(f.sg + 24) = 0x1000;
+		acall(&c, &f, "2sg mem0+hyp p0", 32, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
+		probe_own(&f, 0, 3, 0x2d, "probe 3->2d p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(46)) {
 		TEST_BEGIN(46);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7);
-		*(u64 *)(f.sg + 0) = f.mempa;  *(u64 *)(f.sg + 8) = 0x1000;
-		*(u64 *)(f.sg + 16) = f.mempa2; *(u64 *)(f.sg + 24) = 0x1000;
-		*(u64 *)(f.sg + 32) = f.mempa3; *(u64 *)(f.sg + 40) = 0x1000;
-		*(u64 *)(f.sg + 48) = f.mempa4; *(u64 *)(f.sg + 56) = 0x1000;
-		acall(&c, &f, "4sg A+B+C+D", 64, 4, 24);
-		probeA(&f, "probeA 2d->3");
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		for (i = 0; i < 4; i++) {
+			*(u64 *)(f.sg + i * 16 + 0) = f.mempa[i];
+			*(u64 *)(f.sg + i * 16 + 8) = 0x1000;
+		}
+		acall(&c, &f, "4sg mem0..3", 64, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(47)) {
 		TEST_BEGIN(47);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7); sg2(&f, f.mempa, 0x1000, f.mempa, 0x1000);
-		acall(&c, &f, "2sg A+A dup", 32, 4, 24);
-		mix_reset(&f, 3, 0x2d, 7); sg2(&f, f.mempa, 0x2000, f.mempa + 0x1000, 0x1000);
-		acall(&c, &f, "2sg overlap", 32, 4, 24);
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = f.mempa[0]; *(u64 *)(f.sg + 24) = 0x1000;
+		acall(&c, &f, "2sg dup", 32, 4, 24);
+		probe_own(&f, 0, 0x2d, 3, "probe 2d->3 p0");
 		health("B");
 		TEST_END(1);
 	}
 	if (want(48)) {
 		TEST_BEGIN(48);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7);
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
 		for (i = 0; i < 32; i++) {
-			*(u64 *)(f.sg + i * 16 + 0) = f.mempa;
+			*(u64 *)(f.sg + i * 16 + 0) = f.mempa[0];
 			*(u64 *)(f.sg + i * 16 + 8) = 0x1000;
 		}
-		acall(&c, &f, "32sg A", 0x200, 4, 24);
-		mix_reset(&f, 3, 0x2d, 7);
+		acall(&c, &f, "32sg", 0x200, 4, 24);
+		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
 		for (i = 0; i < 33; i++) {
-			*(u64 *)(f.sg + i * 16 + 0) = f.mempa;
+			*(u64 *)(f.sg + i * 16 + 0) = f.mempa[0];
 			*(u64 *)(f.sg + i * 16 + 8) = 0x1000;
 		}
-		acall(&c, &f, "33sg A", 0x210, 4, 24);
+		acall(&c, &f, "33sg", 0x210, 4, 24);
 		health("B");
 		TEST_END(1);
 	}
 }
 
-/* ============================ phase N4 (T49..T56) ============================== */
-static void phaseN4(void)
+/* ============================ phase O4 (T49..T56) ============================== */
+static void phaseO4(void)
 {
 	struct assign_fx f;
 	struct xregs c;
 	int i;
+	char nm[48];
 
 	if (test_id && (test_id < 49 || test_id > 56))
 		return;
@@ -1035,13 +936,13 @@ static void phaseN4(void)
 	if (want(49)) {
 		TEST_BEGIN(49);
 		health("A");
-		mix_reset(&f, 3, 0x2d, 7); *(u64 *)(f.sg + 0) = 0;
+		s3d(&f, 0x2d, 7); *(u64 *)(f.sg + 0) = 0;
 		acall(&c, &f, "sg addr=0", 16, 4, 24);
-		mix_reset(&f, 3, 0x2d, 7); *(u64 *)(f.sg + 0) = f.mempa + 0x100;
+		s3d(&f, 0x2d, 7); *(u64 *)(f.sg + 0) = f.mempa[0] + 0x100;
 		acall(&c, &f, "sg addr unalign", 16, 4, 24);
-		mix_reset(&f, 3, 0x2d, 7); *(u64 *)(f.sg + 8) = 0;
+		s3d(&f, 0x2d, 7); *(u64 *)(f.sg + 8) = 0;
 		acall(&c, &f, "sg size=0", 16, 4, 24);
-		mix_reset(&f, 3, 0x2d, 7); *(u64 *)(f.sg + 8) = 0x2000;
+		s3d(&f, 0x2d, 7); *(u64 *)(f.sg + 8) = 0x2000;
 		acall(&c, &f, "sg size=2000", 16, 4, 24);
 		health("B");
 		TEST_END(1);
@@ -1106,22 +1007,22 @@ static void phaseN4(void)
 	if (want(56)) {
 		TEST_BEGIN(56);
 		health("A");
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3;
-		put_dst(&f, 0, 0x2d, 7); put_dst(&f, 1, 0x31, 7);
-		acall(&c, &f, "3->[2d,31]", 16, 4, 48);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3;
-		put_dst(&f, 0, 0x2d, 7); put_dst(&f, 1, 3, 7);
-		acall(&c, &f, "3->[2d,3]", 16, 4, 48);
-		assign_reset(&f); *(u32 *)(f.src + 0) = 3;
-		put_dst(&f, 0, 0x2d, 7); put_dst(&f, 1, 0x2d, 7);
-		acall(&c, &f, "3->[2d,2d]", 16, 4, 48);
+		for (i = 0; i < 3; i++) {
+			s3d(&f, 0x2d, 7);
+			*(u64 *)(f.sg + 0) = f.mempa[i];
+			if (i == 0) put_dst(&f, 1, 0x31, 7);
+			else if (i == 1) put_dst(&f, 1, 3, 7);
+			else put_dst(&f, 1, 0x2d, 7);
+			snprintf(nm, sizeof nm, "3->[2d,%s]", i == 0 ? "31" : (i == 1 ? "3" : "2d"));
+			acall(&c, &f, nm, 16, 4, 48);
+		}
 		health("B");
 		TEST_END(1);
 	}
 }
 
-/* ============================ phase N5 (T57..T69) ============================== */
-static void iso_probe(int id, u64 fid, u64 arginfo, struct assign_fx *f)
+/* ============================ phase O5 (T57..T69) ============================== */
+static void iso2(int id, u64 fid, u64 arginfo, struct assign_fx *f)
 {
 	struct xregs c;
 
@@ -1129,15 +1030,15 @@ static void iso_probe(int id, u64 fid, u64 arginfo, struct assign_fx *f)
 	health("A");
 	do_smc(&c, fid, arginfo, 0, 0, 0, f->extpa, 0, 0);
 	EL2T("T%02d iso %llx a=%llx -> x0=%llx x1=%llx", id, fid, arginfo, c.x[0], c.x[1]);
-	do_smc(&c, 0x42000403, 2, 0, 0, 0, 0, 0, 0);
-	EL2T("T%02d after -> x0=%llx x1=%llx", id, c.x[0], c.x[1]);
+	health("H");
 	health("B");
 	TEST_END(1);
 }
 
-static void phaseN5(void)
+static void phaseO5(void)
 {
 	struct assign_fx f;
+	struct xregs c;
 
 	if (test_id && (test_id < 57 || test_id > 69))
 		return;
@@ -1146,28 +1047,29 @@ static void phaseN5(void)
 		return;
 	}
 	assign_reset(&f);
-	if (want(57)) iso_probe(57, 0x42000c1c, 0x0, &f);
-	if (want(58)) iso_probe(58, 0x42001906, 0x1, &f);
-	if (want(59)) iso_probe(59, 0x42001901, 0x43, &f);
-	if (want(60)) iso_probe(60, 0x42001809, 0x2, &f);
-	if (want(61)) iso_probe(61, 0x42001504, 0x0, &f);
-	if (want(62)) iso_probe(62, 0x42000c08, 0x4, &f);
-	if (want(63)) iso_probe(63, 0x42000c18, 0x84, &f);
-	if (want(64)) iso_probe(64, 0x42000c1a, 0x115, &f);
-	if (want(65)) iso_probe(65, 0x42000c1d, 0x1, &f);
-	if (want(66)) iso_probe(66, 0x42000c1e, 0x4, &f);
-	if (want(67)) iso_probe(67, 0x42000601, 0x1, &f);
-	if (want(68)) iso_probe(68, 0x42001907, 0x2, &f);
+	if (want(57)) iso2(57, 0x42000c1d, 0x1, &f);
+	if (want(58)) iso2(58, 0x42000c1e, 0x4, &f);
+	if (want(59)) iso2(59, 0x42000c1a, 0x115, &f);
+	if (want(60)) iso2(60, 0x42000c1c, 0x0, &f);
+	if (want(61)) iso2(61, 0x42001504, 0x0, &f);
+	if (want(62)) iso2(62, 0x42001802, 0x2, &f);
+	if (want(63)) iso2(63, 0x42001803, 0x3, &f);
+	if (want(64)) iso2(64, 0x42001809, 0x2, &f);
+	if (want(65)) iso2(65, 0x42001906, 0x1, &f);
+	if (want(66)) iso2(66, 0x42001901, 0x43, &f);
+	if (want(67)) iso2(67, 0x42001903, 0x23, &f);
+	if (want(68)) iso2(68, 0x42001907, 0x2, &f);
 	if (want(69)) {
 		TEST_BEGIN(69);
 		health("A");
-		sweep46(&f);
+		dir1(&f, &c, "post 3->2d p0", 0, 3, 0x2d, 7);
+		dir1(&f, &c, "post 2d->3 p0", 0, 0x2d, 3, 7);
 		health("B");
 		TEST_END(1);
 	}
 }
 
-/* ============================ phase N6 (T70..T77) TOCTOU ======================= */
+/* ============================ phase O6 (T70..T77) TOCTOU ======================= */
 struct race_ctx {
 	struct task_struct *tsk;
 	int stop;
@@ -1279,7 +1181,7 @@ static void race_run(int id, int mode, int iters)
 	WRITE_ONCE(r.stop, 1);
 	kthread_stop(r.tsk);
 	udelay(100);
-	/* ownership probe of page A: src=2d -> dst=3 (clean baseline = 0x10000018) */
+	/* ownership probe of page 0: src=2d -> dst=3 (clean baseline = 0x10000018) */
 	assign_reset(&f);
 	*(u32 *)(f.src + 0) = 0x2d; *(u32 *)(f.dst + 0) = 3; *(u32 *)(f.dst + 4) = 7;
 	assign_call(&c, &f, f.sgpa, 16, f.srcpa, 4, f.dstpa, 24);
@@ -1290,7 +1192,7 @@ static void race_run(int id, int mode, int iters)
 	     fx0, fx1, c.x[0], c.x[1]);
 }
 
-static void phaseN6(void)
+static void phaseO6(void)
 {
 	if (test_id && (test_id < 70 || test_id > 77))
 		return;
@@ -1304,7 +1206,7 @@ static void phaseN6(void)
 	if (want(77)) { TEST_BEGIN(77); health("A"); race_run(77, 6, 100); health("B"); TEST_END(1); }
 }
 
-/* ============================ phase N7 (T78..T84) concurrency ================== */
+/* ============================ phase O7 (T78..T84) concurrency ================== */
 struct conc_ctx {
 	struct task_struct *tsk;
 	int mode;
@@ -1373,7 +1275,7 @@ static void conc_run(int id, int n0, int n1, int iters)
 	EL2T("T%02d conc done n0=%d n1=%d it=%d", id, n0, n1, iters);
 }
 
-static void phaseN7(void)
+static void phaseO7(void)
 {
 	if (test_id && (test_id < 78 || test_id > 84))
 		return;
@@ -1386,15 +1288,24 @@ static void phaseN7(void)
 	if (want(84)) { TEST_BEGIN(84); health("A"); conc_run(84, 0, 4, 40); health("B"); TEST_END(1); }
 }
 
-/* ============================ phase N8 (T85..T96) ============================== */
-static void phaseN8(void)
+/* ============================ phase O8 (T85..T96) ============================== */
+static void health5(const char *tag, struct assign_fx *f)
+{
+	struct xregs c;
+
+	do_smc(&c, 0x42000403, 2, 0, 0, 0, 0, 0, 0);
+	EL2T("T%02d H%s -> x0=%llx x1=%llx", g_id, tag, c.x[0], c.x[1]);
+	do_smc(&c, 0x42000403, 2, 0, 0, 0, 0x80000000ULL, 0, 0);
+	EL2T("T%02d H%shyp -> x0=%llx", g_id, tag, c.x[0]);
+	(void)f;
+}
+
+static void phaseO8(void)
 {
 	struct assign_fx f;
 	struct xregs c;
-	static const u32 dstv[4] = { 0x2d, 0x31, 0x3a, 0x3d };
-	static const u32 sizes[4] = { 0x1000, 0x2000, 0x100, 0x10 };
 	int i;
-	char nm[48];
+	char nm[64];
 
 	if (test_id && (test_id < 85 || test_id > 96))
 		return;
@@ -1405,150 +1316,169 @@ static void phaseN8(void)
 	if (want(85)) {
 		TEST_BEGIN(85);
 		health("A");
-		one_smc("0403 a=2", 0x42000403, 2, 0, 0, 0, 0);
-		one_smc("0403 x2=1", 0x42000403, 2, 1, 0, 0, f.extpa);
-		one_smc("0403 x3=1", 0x42000403, 2, 0, 1, 0, f.extpa);
-		one_smc("0403 x4=1", 0x42000403, 2, 0, 0, 1, f.extpa);
-		one_smc("0403 x5=hyp", 0x42000403, 2, 0, 0, 0, 0x80000000ULL);
-		one_smc("0403 x5=ext", 0x42000403, 2, 0, 0, 0, f.extpa);
-		health("B");
+		s3d(&f, 0x2d, 7);
+		f.ext[0] = 4; f.ext[1] = f.dstpa; f.ext[2] = 24; f.ext[3] = 0;
+		do_smc(&c, 0x42000c08, 4, 0, 0, 0, f.extpa, 0, 0);
+		EL2T("T%02d 0c08#1 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		health("H1");
+		dir1(&f, &c, "after#1 3->2d p0", 0, 3, 0x2d, 7);
+		do_smc(&c, 0x42000c08, 4, 0, 0, 0, f.extpa, 0, 0);
+		EL2T("T%02d 0c08#2 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		health("H2");
+		health("H3");
 		TEST_END(1);
 	}
 	if (want(86)) {
 		TEST_BEGIN(86);
 		health("A");
-		one_smc("0c1d x2=1", 0x42000c1d, 1, 1, 0, 0, f.extpa);
-		one_smc("0c1d x3=1", 0x42000c1d, 1, 0, 1, 0, f.extpa);
-		one_smc("0c1d x4=1", 0x42000c1d, 1, 0, 0, 1, f.extpa);
-		one_smc("0c1d x5=hyp", 0x42000c1d, 1, 0, 0, 0, 0x80000000ULL);
-		one_smc("0c1d x5=ext", 0x42000c1d, 1, 0, 0, 0, f.extpa);
+		one_smc("0403 a2", 0x42000403, 2, 0, 0, 0, f.extpa);
+		dir1(&f, &c, "normal 3->2d p1", 1, 3, 0x2d, 7);
+		fast_dir(&f, &c, "fast 3->2d p1", 1, 3, 0x2d, 7);
+		one_smc("fast 0403 a2", 0xC2000403ULL, 2, 0, 0, 0, f.extpa);
+		one_smc("fast 0c1d a1", 0xC2000c1dULL, 1, 0, 0, 0, f.extpa);
+		one_smc("fast 0c1e a4", 0xC2000c1eULL, 4, 0, 0, 0, f.extpa);
+		one_smc("fast 0c18 a84", 0xC2000c18ULL, 0x84, 0, 0, 0, f.extpa);
+		one_smc("fast 0c08 a4", 0xC2000c08ULL, 4, 0, 0, 0, f.extpa);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(87)) {
 		TEST_BEGIN(87);
 		health("A");
-		one_smc("0c1e x2=1", 0x42000c1e, 4, 1, 0, 0, f.extpa);
-		one_smc("0c1e x3=1", 0x42000c1e, 4, 0, 1, 0, f.extpa);
-		one_smc("0c1e x4=1", 0x42000c1e, 4, 0, 0, 1, f.extpa);
-		one_smc("0c1e x5=hyp", 0x42000c1e, 4, 0, 0, 0, 0x80000000ULL);
-		one_smc("0c1e x5=ext", 0x42000c1e, 4, 0, 0, 0, f.extpa);
+		fast_dir(&f, &c, "fast 3->2d p2", 2, 3, 0x2d, 7);
+		fast_dir(&f, &c, "fast 2d->3 p2", 2, 0x2d, 3, 7);
+		fast_dir(&f, &c, "fast 3->2d p2 again", 2, 3, 0x2d, 7);
+		fast_dir(&f, &c, "fast 3->2d p2 dup", 2, 3, 0x2d, 7);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(88)) {
 		TEST_BEGIN(88);
 		health("A");
-		one_smc("1907 x2=0", 0x42001907, 2, 0, 0, 0, f.extpa);
-		one_smc("1907 x2=1", 0x42001907, 2, 1, 0, 0, f.extpa);
-		one_smc("1907 x2=ext", 0x42001907, 2, f.extpa, 0, 0, f.extpa);
-		one_smc("1907 x2=hyp", 0x42001907, 2, 0x80000000ULL, 0, 0, f.extpa);
-		one_smc("1907 x3=1", 0x42001907, 2, 0, 1, 0, f.extpa);
-		one_smc("1907 x5=hyp", 0x42001907, 2, 0, 0, 0, 0x80000000ULL);
+		dir1(&f, &c, "normal 2d->3 p0", 0, 0x2d, 3, 7);
+		fast_dir(&f, &c, "fast 2d->3 p0", 0, 0x2d, 3, 7);
+		fast_dir(&f, &c, "fast 3->2d p0", 0, 3, 0x2d, 7);
+		fast_dir(&f, &c, "fast 2d->3 p0 again", 0, 0x2d, 3, 7);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(89)) {
 		TEST_BEGIN(89);
 		health("A");
-		one_smc("1906 x2=1", 0x42001906, 1, 1, 0, 0, f.extpa);
-		one_smc("1906 x2=hyp", 0x42001906, 1, 0x80000000ULL, 0, 0, f.extpa);
-		one_smc("1906 x3=1", 0x42001906, 1, 0, 1, 0, f.extpa);
-		one_smc("1906 x5=hyp", 0x42001906, 1, 0, 0, 0, 0x80000000ULL);
-		one_smc("1906 x5=ext", 0x42001906, 1, 0, 0, 0, f.extpa);
+		/* fast path error-code probes with invalid args */
+		s3d(&f, 0x2d, 7);
+		f.ext[0] = 4; f.ext[1] = f.dstpa; f.ext[2] = 24; f.ext[3] = 0;
+		do_smc(&c, 0xC2000c16ULL, 0x1117, 0, 16, f.srcpa, f.extpa, 0, 0);
+		EL2T("T%02d fast sgpa0 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		do_smc(&c, 0xC2000c16ULL, 0x1117, f.sgpa, 0, f.srcpa, f.extpa, 0, 0);
+		EL2T("T%02d fast sglen0 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		do_smc(&c, 0xC2000c16ULL, 0x1117, f.sgpa, 16, 0, f.extpa, 0, 0);
+		EL2T("T%02d fast srcpa0 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		do_smc(&c, 0xC2000c16ULL, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
+		EL2T("T%02d fast 3->2d p0 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		s3d(&f, 0x2d, 0);
+		*(u64 *)(f.sg + 0) = f.mempa[3];
+		f.ext[0] = 4; f.ext[1] = f.dstpa; f.ext[2] = 24; f.ext[3] = 1;
+		do_smc(&c, 0xC2000c16ULL, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
+		EL2T("T%02d fast ext3=1 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		do_smc(&c, 0xC2000c16ULL, 0x1117, f.sgpa, 16, f.srcpa, 0, 0, 0);
+		EL2T("T%02d fast extpa0 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(90)) {
 		TEST_BEGIN(90);
 		health("A");
-		one_smc("1901 x2=1", 0x42001901, 0x43, 1, 0, 0, f.extpa);
-		one_smc("1901 x2=ext", 0x42001901, 0x43, f.extpa, 0, 0, f.extpa);
-		one_smc("1901 x2=hyp", 0x42001901, 0x43, 0x80000000ULL, 0, 0, f.extpa);
-		one_smc("1901 x3=1", 0x42001901, 0x43, 0, 1, 0, f.extpa);
-		one_smc("1901 x5=hyp", 0x42001901, 0x43, 0, 0, 0, 0x80000000ULL);
-		one_smc("1901 x5=ext", 0x42001901, 0x43, 0, 0, 0, f.extpa);
+		one_smc("fast 0c1d a1", 0xC2000c1dULL, 1, 0, 0, 0, f.extpa);
+		one_smc("fast 0c1c a0", 0xC2000c1cULL, 0, 0, 0, 0, f.extpa);
+		one_smc("fast 0601 a1", 0xC2000601ULL, 1, 0, 0, 0, f.extpa);
+		one_smc("fast 1504 a0", 0xC2001504ULL, 0, 0, 0, 0, f.extpa);
+		one_smc("fast 1802 a2", 0xC2001802ULL, 2, 0, 0, 0, f.extpa);
+		one_smc("fast 1803 a3", 0xC2001803ULL, 3, 0, 0, 0, f.extpa);
+		one_smc("fast 1901 a43", 0xC2001901ULL, 0x43, 0, 0, 0, f.extpa);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(91)) {
 		TEST_BEGIN(91);
 		health("A");
-		s3d(&f, 0x2d, 7);
-		f.ext[0] = 4; f.ext[1] = f.dstpa; f.ext[2] = 24; f.ext[3] = 0;
-		do_smc(&c, 0x42000c16, 0x2117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d a=2117 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x42000c16, 0x5117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d a=5117 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x42000c16, 0x1115, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d a=1115 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x42000c16, 0x111f, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
-		EL2T("T%02d a=111f -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
-		do_smc(&c, 0x42000c16, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 1, 0);
-		EL2T("T%02d x6=1 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		hvc_0x6000(&c, 0x5100000000008001ULL, 0, 0, 0, 0, 0, 0, 0);
+		EL2T("T%02d hvc 6000 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		hvc_0x6001(&c, 0, 0, 0, 0, 0, 0, 0, 0);
+		EL2T("T%02d hvc 6001 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		one_smc("0403 a2 x5=extpa", 0x42000403, 2, 0, 0, 0, f.extpa);
+		one_smc("4200ffff a0", 0x4200ffffULL, 0, 0, 0, 0, f.extpa);
+		one_smc("80000000 a0", 0x80000000ULL, 0, 0, 0, 0, f.extpa);
+		one_smc("02000000 a0", 0x02000000ULL, 0, 0, 0, 0, f.extpa);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(92)) {
-		static const u64 ep[5] = { 0xdead0000ULL, 0xfffff000ULL, 0x1000ULL, 0ULL, 0 };
 		TEST_BEGIN(92);
 		health("A");
-		s3d(&f, 0x2d, 7);
-		f.ext[0] = 4; f.ext[1] = f.dstpa; f.ext[2] = 24; f.ext[3] = 0;
-		for (i = 0; i < 5; i++) {
-			u64 x5 = (i == 4) ? f.extpa : ep[i];
-			do_smc(&c, 0x42000c16, 0x1117, f.sgpa, 16, f.srcpa, x5, 0, 0);
-			snprintf(nm, sizeof nm, "extpa v%llx", x5);
-			EL2T("T%02d %s -> x0=%llx x1=%llx", g_id, nm, c.x[0], c.x[1]);
-		}
+		fast_dir(&f, &c, "fast 3->31 p3", 3, 3, 0x31, 7);
+		fast_dir(&f, &c, "fast 31->3 p3", 3, 0x31, 3, 7);
+		fast_dir(&f, &c, "fast 3->2a p3", 3, 3, 0x2a, 7);
+		fast_dir(&f, &c, "fast 2a->3 p3", 3, 0x2a, 3, 7);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(93)) {
 		TEST_BEGIN(93);
 		health("A");
-		for (i = 0; i < 4; i++) {
-			s3d(&f, dstv[i], i == 0 ? 0 : 7);
-			snprintf(nm, sizeof nm, "3->%x p=%d", dstv[i], i == 0 ? 0 : 7);
-			acall(&c, &f, nm, 16, 4, 24);
-		}
+		s3d(&f, 0x2d, 7);
+		f.ext[0] = 4; f.ext[1] = f.dstpa; f.ext[2] = 24; f.ext[3] = 0;
+		do_smc(&c, 0xC2000c16ULL, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 1, 1);
+		EL2T("T%02d fast x6reg=1 x7reg=1 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		f.ext[3] = 1;
+		do_smc(&c, 0xC2000c16ULL, 0x1117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
+		EL2T("T%02d fast ext3=1 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
+		do_smc(&c, 0xC2000c16ULL, 0x2117, f.sgpa, 16, f.srcpa, f.extpa, 0, 0);
+		EL2T("T%02d fast arginfo2117 -> x0=%llx x1=%llx", g_id, c.x[0], c.x[1]);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(94)) {
 		TEST_BEGIN(94);
 		health("A");
-		for (i = 0; i < 4; i++) {
-			s3d(&f, 0x2d, 7);
-			*(u64 *)(f.sg + 8) = sizes[i];
-			snprintf(nm, sizeof nm, "3->2d sgsz=%x", sizes[i]);
-			acall(&c, &f, nm, 16, 4, 24);
-		}
+		dir1(&f, &c, "normal 3->2d p4", 4, 3, 0x2d, 7);
+		dir1(&f, &c, "normal 2d->3 p4", 4, 0x2d, 3, 7);
+		one_smc("normal 0c1c a0", 0x42000c1cULL, 0, 0, 0, 0, f.extpa);
+		health("M");
+		fast_dir(&f, &c, "fast 3->2d p4", 4, 3, 0x2d, 7);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(95)) {
 		TEST_BEGIN(95);
 		health("A");
-		sweep46(&f);
+		one_smc("0403 a2 x2=1", 0x42000403, 2, 1, 0, 0, f.extpa);
+		one_smc("0403 a2 x3=1", 0x42000403, 2, 0, 1, 0, f.extpa);
+		one_smc("0403 a2 x4=1", 0x42000403, 2, 0, 0, 1, f.extpa);
+		one_smc("0403 a2 x5=hyp", 0x42000403, 2, 0, 0, 0, 0x80000000ULL);
+		one_smc("0403 a2 x5=ext", 0x42000403, 2, 0, 0, 0, f.extpa);
 		health("B");
 		TEST_END(1);
 	}
 	if (want(96)) {
 		TEST_BEGIN(96);
 		health("A");
-		s3d(&f, 0x2d, 7);
-		acall(&c, &f, "3->2d", 16, 4, 24);
-		probeA(&f, "probeA 2d->3");
-		one_smc("0403", 0x42000403, 2, 0, 0, 0, 0);
+		fast_dir(&f, &c, "final fast 3->2d p5", 5, 3, 0x2d, 7);
+		fast_dir(&f, &c, "final fast 2d->3 p5", 5, 0x2d, 3, 7);
+		dir1(&f, &c, "final normal 3->2d p5", 5, 3, 0x2d, 7);
 		health("B");
+		health5("C", &f);
+		for (i = 0; i < 2; i++) {
+			snprintf(nm, sizeof nm, "final probe %d", i);
+			dir1(&f, &c, nm, 6 + i, 3, 0x2d, 7);
+		}
 		TEST_END(1);
 	}
 }
 
 static int __init el2test_init(void)
 {
-	EL2T("module load start (linux %u.%u.%u test_id=%d, set N)",
+	EL2T("module load start (linux %u.%u.%u test_id=%d, set O)",
 	     (LINUX_VERSION_CODE >> 16) & 0xff, (LINUX_VERSION_CODE >> 8) & 0xff,
 	     LINUX_VERSION_CODE & 0xff, test_id);
 	if (test_id < 0 || test_id > 96) {
@@ -1556,14 +1486,14 @@ static int __init el2test_init(void)
 		return -EINVAL;
 	}
 	state_init();
-	phaseN1();
-	phaseN2();
-	phaseN3();
-	phaseN4();
-	phaseN5();
-	phaseN6();
-	phaseN7();
-	phaseN8();
+	phaseO1();
+	phaseO2();
+	phaseO3();
+	phaseO4();
+	phaseO5();
+	phaseO6();
+	phaseO7();
+	phaseO8();
 	state_paint(PH_DONE, test_id);
 	EL2T("module load end (test_id=%d) rc=-EAGAIN", test_id);
 	/* Return an error so the kernel unloads us; initramfs reloads for the next test. */
@@ -1580,4 +1510,4 @@ module_init(el2test_init);
 module_exit(el2test_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("EL1->EL2 interface probe (set N: qhee_hyp_assign deep tests, ownership, races)");
+MODULE_DESCRIPTION("EL1->EL2 interface probe (set O: leak-safe qhee_hyp_assign deep tests + ctx leak/DoS)");
