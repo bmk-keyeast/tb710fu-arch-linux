@@ -22,11 +22,10 @@
  * test_id=0 (default): run all tests in one module load (original behaviour).
  * test_id=1..96      : run only that test; module init returns -EAGAIN at the end so the
  *                      module is auto-unloaded and the initramfs can insmod the next id.
- *                      (set V: QHEE SMC handler probes. T1..4 sanity/0601/HVC;
- *                       T5..24 PIL 0x020002xx periph sweep + mem_area/init_image with
- *                       cpusys/EL2 addresses; T25..38 SHMB 0c1c/0c1d/0c1e; T39..58 1909/
- *                       1907/CameraSS/1901; T59..80 1506 SMMU PV; T81..95 022001 arg0
- *                       sweep + arg1 OOB index; T96 final health/2201/HVC.)
+ *                      (set W: 1506 SMMU paravirt attach ABI probes. T1 health,
+ *                       T2 HVC, T3-T6 SID scan 0..0xffff (op0), T7 SMMU/TBU base
+ *                       keys, T8 safe-SID attach, T9 EL2-PA mapping-check gate,
+ *                       T93 final health, T94-T96 op4 ALL_S1_BYPASS 0/ubwcp/kgsl.)
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -314,513 +313,306 @@ static void dump(const char *what, struct xregs *c)
                             EL2T("T%02d %s", g_id, (ok) ? "PASS" : "UNEXPECTED"); \
 	dsb(sy); } while (0)
 
-/* ============================ set V tests ======================================= */
+/* ============================ set W tests ======================================= */
 /*
- * Set V: QHEE SMC handler probes (static audit live verification).
+ * Set W: QHEE 0x02001506 (SVC_SMMU_PROGRAM cmd 6) SMMU paravirt syscall probes
+ * with the real ABI recovered from qcom-scm.ko (sm8650):
+ *   qcom_scm_paravirt_smmu_attach(sid, asid, ste_pa, ste_size, cd_pa, cd_size)
+ *   qcom_scm_paravirt_tlb_inv(asid, sid) -> op 2
+ *   qcom_scm_paravirt_smmu_detach(sid)   -> op 1
+ * SMC layout: fid=0x42001506, x1=0x22200a (10 args), x2=args[0] (op),
+ * x3=args[1] (sid), x4=args[2] (asid), x5=phys(ctx[0..6]=args[3..9]).
+ * Attach args: [0]=0, [1]=sid, [2]=asid, [3]=0, [4]=ste_pa, [5]=ste_size,
+ * [6]=cd_pa, [7]=cd_size, [8]=[9]=0. Handler result status -> guest x1.
  *
- * ABI (verified in set M..U): do_smc(fid, x1=arginfo, x2..x7=args).
- *   arginfo MUST equal the handler table flags word; its low nibble = arg count n.
- *   n<=4 : handler args = guest x2..x(n+1); out ptr in handler x_n.
- *   n>=5 : handler args 0..2 = guest x2..x4; guest x5 = pointer to (n-3) qword
- *          context array (args 3..n-1), copied by EL2 useraccess; out ptr next.
- *   out[0..2] are returned in guest x1..x3.
- *
- *  T1-T4     sanity: 0403 health, 0601 supported/unsupported, HVC 0x6000 identify
- *  T5-T24    PIL 0x020002xx: periph 0..0x34 sweep (0207), OOR, 0206/0205/021c/0208,
- *            0201 init_image with 0/cpusys/EL2-data/EL2-text as metadata addr,
- *            0202 mem_area with cpusys/EL2-data/EL2-text/pvmfw/0/overflow/fb/second periph,
- *            010a set_state
- *  T25-T38   SHMB: 0c1d delete, 0c1e create cpusys vs EL2/pvmfw, vmid 2d/3f, count 5, perm 0,
- *            0c1c init x3, 0c1d delete handle 1
- *  T39-T45   1909 (buffer ptr/size probes)
- *  T46-T55   CameraSS 1801..1809, 1901, 0601 0200xx
- *  T56-T77   1506 SMMU PV syscall probes (arg0/arg1/arg2/context variants)
- *  T78-T92   022001: arg0 sweep, then arg1 (16-bit OOB index) sweep 1/0x100/0x4000
- *  T93       final: health + 022001 (0,0) + HVC identify
- *  T94-T96   1907 (0,0), (1,1), (0x100,0x100)  [hung EL2 on run1/run2 -> last]
+ * T1  health 0403
+ * T2  HVC 0x6000 identify
+ * T3-T6  op0 SID scan 0..0xffff in 0x4000 chunks (ste/cd=0 so handler stops
+ *        before SMMU programming; x1=4 table miss, 1 device lookup fail,
+ *        3 device ok then null-buffer check)
+ * T7  op0 with SMMU/TBU base addresses as key (if table keyed by address)
+ * T8  safe SIDs {0x540 sdhci-disabled, 0x400 iommu-test, 0x7 kgsl-test}:
+ *     null check, then attach with owned pages if any hits
+ * T9  first SID hit in 0..0x1fff: attach with EL2 PA (0x80000000/0x80002000)
+ *     and owned-ste + EL2-cd (must fail mapping check before any SMMU write)
+ * T93 final health + 2201(0,0) + HVC identify
+ * T94 op4 (ALL_S1_BYPASS) arg1=0 (invalid SMMU base baseline)
+ * T95 op4 arg1=0x179a0000 (ubwcp-smmu base)
+ * T96 op4 arg1=0x3da0000  (kgsl-smmu base)   [last: may reprogram SMMU]
  */
 #include <linux/mm.h>
 #include <linux/slab.h>
+#include <linux/sched.h>
 
-static void v_log(struct xregs *c, const char *tag, u64 x2, u64 x3, u64 x4, u64 x5)
+static void w_log(struct xregs *c, const char *tag, u64 a0, u64 a1, u64 a2, u64 a3)
 {
 	EL2T("T%02d %s a=%llx,%llx,%llx,%llx -> x0=%llx x1=%llx x2=%llx x3=%llx",
-	     g_id, tag, x2, x3, x4, x5,
+	     g_id, tag, a0, a1, a2, a3,
 	     (unsigned long long)c->x[0], (unsigned long long)c->x[1],
 	     (unsigned long long)c->x[2], (unsigned long long)c->x[3]);
 }
 
-static void smc_probe(struct xregs *c, const char *tag, u64 fid, u64 ai,
-		      u64 x2, u64 x3, u64 x4, u64 x5)
-{
-	state_paint(PH_PRE, g_id);
-	dsb(sy);
-	do_smc(c, fid, ai, x2, x3, x4, x5, 0, 0);
-	v_log(c, tag, x2, x3, x4, x5);
-}
+struct wseg { u32 s, e, st; };
 
-/* PIL: returns found count; fills out[] with existing peripheral indices */
-static int v_pil_scan(int *out, int max)
-{
-	int n = 0;
-	u64 i;
-
-	for (i = 0; i <= 0x34; i++) {
-		struct xregs c;
-
-		do_smc(&c, 0x42000207ULL, 0x1ULL, i, 0, 0, 0, 0, 0);
-		if (c.x[1]) {
-			if (n < max)
-				out[n] = (int)i;
-			n++;
-		}
-	}
-	return n;
-}
-
-static int v_pil_nth(int idx)
-{
-	int found[0x40];
-	int n = v_pil_scan(found, 0x40);
-
-	if (n <= 0 || idx >= n)
-		return -1;
-	return found[idx];
-}
-
-static void phaseV1(void)
-{
-	struct xregs c;
-
-	if (test_id && (test_id < 1 || test_id > 4))
-		return;
-	if (want(1)) {
-		TEST_BEGIN(1);
-		do_smc(&c, 0x42000403ULL, 2, 0, 0, 0, 0, 0, 0);
-		EL2T("T%02d HEALTH -> x0=%llx x1=%llx", g_id,
-		     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
-		TEST_END(1);
-	}
-	if (want(2)) {
-		TEST_BEGIN(2);
-		smc_probe(&c, "0601 0c16", 0x42000601ULL, 1, 0x02000c16ULL, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(3)) {
-		TEST_BEGIN(3);
-		smc_probe(&c, "0601 ffff", 0x42000601ULL, 1, 0x0200ffffULL, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(4)) {
-		TEST_BEGIN(4);
-		hvc_0x6000(&c, 0x5100000000008001ULL, 0, 0, 0, 0, 0, 0, 0);
-		EL2T("T%02d HVC6000 -> x0=%llx x1=%llx", g_id,
-		     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
-		TEST_END(1);
-	}
-}
-
-static void phaseV2(void)
-{
-	struct xregs c;
-	int found[0x40];
-	int n, p0, p1, i;
-
-	if (test_id && (test_id < 5 || test_id > 24))
-		return;
-	if (test_id == 0 || (test_id >= 5 && test_id <= 24)) {
-		n = v_pil_scan(found, 0x40);
-	} else {
-		n = 0;
-	}
-	if (want(5)) {
-		TEST_BEGIN(5);
-		EL2T("T%02d PILSWEEP n=%d", g_id, n);
-		for (i = 0; i < n && i < 8; i++)
-			EL2T("T%02d PILIDX %x", g_id, found[i]);
-		TEST_END(1);
-	}
-	if (want(6)) {
-		u64 o[5] = { 0x35, 0x36, 0xff, 0x100, 0xffffffffULL };
-		int k;
-
-		TEST_BEGIN(6);
-		for (k = 0; k < 5; k++) {
-			do_smc(&c, 0x42000207ULL, 1, o[k], 0, 0, 0, 0, 0);
-			EL2T("T%02d 0207 idx=%llx -> x0=%llx x1=%llx", g_id, o[k],
-			     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
-		}
-		TEST_END(1);
-	}
-	p0 = (n > 0) ? found[0] : -1;
-	p1 = (n > 1) ? found[1] : -1;
-	if (want(7)) {
-		TEST_BEGIN(7);
-		smc_probe(&c, "0206 unlock", 0x42000206ULL, 1, (u64)p0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(8)) {
-		TEST_BEGIN(8);
-		smc_probe(&c, "0205 authreset", 0x42000205ULL, 1, (u64)p0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(9)) {
-		TEST_BEGIN(9);
-		smc_probe(&c, "021c resume", 0x4200021cULL, 1, (u64)p0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(10)) {
-		TEST_BEGIN(10);
-		smc_probe(&c, "0208 exists", 0x42000208ULL, 1, (u64)p0, 0, 0, 0);
-		smc_probe(&c, "0207 exists", 0x42000207ULL, 1, (u64)p0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(11)) {
-		TEST_BEGIN(11);
-		smc_probe(&c, "0201 meta0", 0x42000201ULL, 0x82, (u64)p0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(12)) {
-		TEST_BEGIN(12);
-		smc_probe(&c, "0201 cpusys", 0x42000201ULL, 0x82, (u64)p0, 0x80e00000ULL, 0, 0);
-		TEST_END(1);
-	}
-	if (want(13)) {
-		TEST_BEGIN(13);
-		smc_probe(&c, "0201 el2data", 0x42000201ULL, 0x82, (u64)p0, 0x80200000ULL, 0, 0);
-		TEST_END(1);
-	}
-	if (want(14)) {
-		TEST_BEGIN(14);
-		smc_probe(&c, "0201 el2text", 0x42000201ULL, 0x82, (u64)p0, 0x80000000ULL, 0, 0);
-		TEST_END(1);
-	}
-	if (want(15)) {
-		TEST_BEGIN(15);
-		smc_probe(&c, "0202 cpusys", 0x42000202ULL, 3, (u64)p0, 0x80e00000ULL, 0x1000, 0);
-		TEST_END(1);
-	}
-	if (want(16)) {
-		TEST_BEGIN(16);
-		smc_probe(&c, "0202 el2data", 0x42000202ULL, 3, (u64)p0, 0x80200000ULL, 0x1000, 0);
-		TEST_END(1);
-	}
-	if (want(17)) {
-		TEST_BEGIN(17);
-		smc_probe(&c, "0202 el2text", 0x42000202ULL, 3, (u64)p0, 0x80000000ULL, 0x1000, 0);
-		TEST_END(1);
-	}
-	if (want(18)) {
-		TEST_BEGIN(18);
-		smc_probe(&c, "0202 pvmfw", 0x42000202ULL, 3, (u64)p0, 0x824a0000ULL, 0x1000, 0);
-		TEST_END(1);
-	}
-	if (want(19)) {
-		TEST_BEGIN(19);
-		smc_probe(&c, "0202 size0", 0x42000202ULL, 3, (u64)p0, 0x80e00000ULL, 0, 0);
-		TEST_END(1);
-	}
-	if (want(20)) {
-		TEST_BEGIN(20);
-		smc_probe(&c, "0202 ovf", 0x42000202ULL, 3, (u64)p0, 0xfffffffffffff000ULL, 0x2000, 0);
-		TEST_END(1);
-	}
-	if (want(21)) {
-		TEST_BEGIN(21);
-		EL2T("T%02d p1=%x", g_id, (unsigned)p1);
-		smc_probe(&c, "0202 p1 cpusys", 0x42000202ULL, 3, (u64)p1, 0x80e00000ULL, 0x1000, 0);
-		TEST_END(1);
-	}
-	if (want(22)) {
-		TEST_BEGIN(22);
-		smc_probe(&c, "0202 fb", 0x42000202ULL, 3, (u64)p0, 0xd5100000ULL, 0x1000, 0);
-		TEST_END(1);
-	}
-	if (want(23)) {
-		TEST_BEGIN(23);
-		smc_probe(&c, "010a st5", 0x4200010aULL, 2, 5, (u64)p0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(24)) {
-		TEST_BEGIN(24);
-		smc_probe(&c, "010a st0", 0x4200010aULL, 2, 0, (u64)p0, 0, 0);
-		TEST_END(1);
-	}
-}
-
-static void phaseV3(void)
-{
-	struct xregs c;
-
-	if (test_id && (test_id < 25 || test_id > 38))
-		return;
-	if (want(25)) {
-		TEST_BEGIN(25);
-		smc_probe(&c, "0c1d h0", 0x42000c1dULL, 1, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(26)) {
-		TEST_BEGIN(26);
-		smc_probe(&c, "0c1e cpusys", 0x42000c1eULL, 4, 0x80e00000ULL, 0x80e00000ULL, 0x101aULL, 0);
-		TEST_END(1);
-	}
-	if (want(27)) {
-		TEST_BEGIN(27);
-		smc_probe(&c, "0c1e el2data", 0x42000c1eULL, 4, 0x80200000ULL, 0x80200000ULL, 0x101aULL, 0);
-		TEST_END(1);
-	}
-	if (want(28)) {
-		TEST_BEGIN(28);
-		smc_probe(&c, "0c1e el2text", 0x42000c1eULL, 4, 0x80000000ULL, 0x80000000ULL, 0x101aULL, 0);
-		TEST_END(1);
-	}
-	if (want(29)) {
-		TEST_BEGIN(29);
-		smc_probe(&c, "0c1e pvmfw", 0x42000c1eULL, 4, 0x824a0000ULL, 0x824a0000ULL, 0x101aULL, 0);
-		TEST_END(1);
-	}
-	if (want(30)) {
-		TEST_BEGIN(30);
-		smc_probe(&c, "0c1e cpu+2d", 0x42000c1eULL, 4, 0x80e00007ULL, 0x80e00000ULL, 0x121aULL, 0x2d);
-		TEST_END(1);
-	}
-	if (want(31)) {
-		TEST_BEGIN(31);
-		smc_probe(&c, "0c1e el2+2d", 0x42000c1eULL, 4, 0x80200007ULL, 0x80200000ULL, 0x121aULL, 0x2d);
-		TEST_END(1);
-	}
-	if (want(32)) {
-		TEST_BEGIN(32);
-		smc_probe(&c, "0c1e vmid3f", 0x42000c1eULL, 4, 0x80e00007ULL, 0x80e00000ULL, 0x121aULL, 0x3f);
-		TEST_END(1);
-	}
-	if (want(33)) {
-		TEST_BEGIN(33);
-		smc_probe(&c, "0c1e cnt5", 0x42000c1eULL, 4, 0x80e00007ULL, 0x80e00000ULL, 0xa1aULL, 0x2d);
-		TEST_END(1);
-	}
-	if (want(34)) {
-		TEST_BEGIN(34);
-		smc_probe(&c, "0c1e perm0", 0x42000c1eULL, 4, 0x80e00000ULL, 0x80e00000ULL, 0x121aULL, 0x2d);
-		TEST_END(1);
-	}
-	if (want(35)) {
-		TEST_BEGIN(35);
-		smc_probe(&c, "0c1c #1", 0x42000c1cULL, 0, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(36)) {
-		TEST_BEGIN(36);
-		smc_probe(&c, "0c1c #2", 0x42000c1cULL, 0, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(37)) {
-		TEST_BEGIN(37);
-		smc_probe(&c, "0c1c #3", 0x42000c1cULL, 0, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(38)) {
-		TEST_BEGIN(38);
-		smc_probe(&c, "0c1d h1", 0x42000c1dULL, 1, 1, 0, 0, 0);
-		TEST_END(1);
-	}
-}
-
-static void phaseV4(void)
-{
-	struct xregs c;
-	void *buf = NULL;
-
-	if (test_id && (test_id < 39 || test_id > 55))
-		return;
-	if (test_id == 0 || (test_id >= 42 && test_id <= 45))
-		buf = kzalloc(0x200, GFP_KERNEL);
-	if (want(39)) {
-		TEST_BEGIN(39);
-		smc_probe(&c, "1909 null", 0x42001909ULL, 0x224, 0, 0xd8, 0, 0);
-		TEST_END(1);
-	}
-	if (want(40)) {
-		TEST_BEGIN(40);
-		smc_probe(&c, "1909 badva", 0x42001909ULL, 0x224, 0xffffffffULL, 0xd8, 0, 0);
-		TEST_END(1);
-	}
-	if (want(41)) {
-		TEST_BEGIN(41);
-		smc_probe(&c, "1909 el2pa", 0x42001909ULL, 0x224, 0x80200000ULL, 0xd8, 0, 0);
-		TEST_END(1);
-	}
-	if (want(42)) {
-		TEST_BEGIN(42);
-		EL2T("T%02d buf=%llx", g_id, (unsigned long long)(u64)(uintptr_t)buf);
-		smc_probe(&c, "1909 buf d8", 0x42001909ULL, 0x224, (u64)(uintptr_t)buf, 0xd8, 0, 0);
-		TEST_END(1);
-	}
-	if (want(43)) {
-		TEST_BEGIN(43);
-		smc_probe(&c, "1909 buf 0", 0x42001909ULL, 0x224, (u64)(uintptr_t)buf, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(44)) {
-		TEST_BEGIN(44);
-		smc_probe(&c, "1909 buf 1000", 0x42001909ULL, 0x224, (u64)(uintptr_t)buf, 0x1000, 0, 0);
-		TEST_END(1);
-	}
-	if (want(45)) {
-		TEST_BEGIN(45);
-		smc_probe(&c, "1909 buf 40", 0x42001909ULL, 0x224, (u64)(uintptr_t)buf, 0x40, 0, 0);
-		TEST_END(1);
-	}
-	if (want(46)) {
-		TEST_BEGIN(46);
-		smc_probe(&c, "1801", 0x42001801ULL, 0, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(47)) {
-		TEST_BEGIN(47);
-		smc_probe(&c, "1802", 0x42001802ULL, 2, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(48)) {
-		TEST_BEGIN(48);
-		smc_probe(&c, "1803", 0x42001803ULL, 3, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(49)) {
-		TEST_BEGIN(49);
-		smc_probe(&c, "1805", 0x42001805ULL, 2, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(54)) {
-		TEST_BEGIN(54);
-		smc_probe(&c, "1901 0", 0x42001901ULL, 0x43, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(55)) {
-		TEST_BEGIN(55);
-		smc_probe(&c, "0601 0201", 0x42000601ULL, 1, 0x02000201ULL, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (buf)
-		kfree(buf);
-}
-
-struct v1506_case {
-	u64 a0, a1, a2, ctx0;
-};
-
-static const struct v1506_case v1506[22] = {
-	{ 4, 0, 0, 0 },
-	{ 4, 0x80000000ULL, 0, 0 },
-	{ 4, 0x80200000ULL, 0, 0 },
-	{ 4, 0x80e00000ULL, 0, 0 },
-	{ 4, 0x824a0000ULL, 0, 0 },
-	{ 0, 0, 0, 0 },
-	{ 0, 0x80000000ULL, 0, 0 },
-	{ 0, 0x80200000ULL, 0, 0 },
-	{ 0, 0x80e00000ULL, 0, 0 },
-	{ 0, 0xdeadbeefULL, 0, 0 },
-	{ 1, 0, 0, 0 },
-	{ 2, 0, 0, 0 },
-	{ 3, 0, 0, 0 },
-	{ 5, 0, 0, 0 },
-	{ 0xffffffffULL, 0, 0, 0 },
-	{ 4, 0, 0xdeadbeefULL, 0 },
-	{ 0, 0, 0xdeadbeefULL, 0 },
-	{ 4, 0x80000000ULL, 0, 0x1234 },
-	{ 0, 0x80000000ULL, 0, 0x1000 },
-	{ 0, 0, 0, 0xffffffffffffffffULL },
-	{ 4, 0, 0, 0xffffffffffffffffULL },
-	{ 0, 0x81d00000ULL, 0, 0 },
-};
-
-static void phaseV5(void)
+static void w_scan_sid(u32 lo, u32 hi)
 {
 	struct xregs c;
 	struct page *pg;
-	u64 *ctx = NULL;
-	int i;
+	u64 *ctx;
+	u64 pa;
+	u32 sid, hits = 0, nseg = 0, nfirst = 0;
+	u32 first_sid[4], first_st[4];
+	struct wseg seg[4];
+	bool open = false;
+	u32 seg_s = 0, seg_e = 0, seg_st = 0;
 
-	if (test_id && (test_id < 56 || test_id > 77))
-		return;
 	pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	if (!pg) {
 		EL2T("T%02d alloc_page failed", g_id);
 		return;
 	}
 	ctx = page_address(pg);
-	for (i = 0; i < 22; i++) {
-		int id = 56 + i;
-		u64 ctxpa = virt_to_phys(ctx);
+	__builtin_memset(ctx, 0, PAGE_SIZE);
+	pa = virt_to_phys(ctx);
+	for (sid = lo; ; sid++) {
+		u32 st;
 
-		if (!want(id))
-			continue;
-		TEST_BEGIN(id);
-		__builtin_memset(ctx, 0, PAGE_SIZE);
-		ctx[0] = v1506[i].ctx0;
-		state_paint(PH_PRE, g_id);
-		dsb(sy);
-		do_smc(&c, 0x42001506ULL, 0x22200aULL, v1506[i].a0, v1506[i].a1,
-		       v1506[i].a2, ctxpa, 0, 0);
-		v_log(&c, "1506", v1506[i].a0, v1506[i].a1, v1506[i].a2, v1506[i].ctx0);
-		TEST_END(1);
+		do_smc(&c, 0x42001506ULL, 0x22200aULL, 0, sid, 0, pa, 0, 0);
+		st = (u32)c.x[1];
+		if (st != 4) {
+			hits++;
+			if (nfirst < 4) {
+				first_sid[nfirst] = sid;
+				first_st[nfirst] = st;
+				nfirst++;
+			}
+			if (!open) {
+				open = true;
+				seg_s = sid;
+				seg_st = st;
+			} else if (seg_st != st) {
+				if (nseg < 4) {
+					seg[nseg].s = seg_s;
+					seg[nseg].e = sid - 1;
+					seg[nseg].st = seg_st;
+					nseg++;
+				}
+				seg_s = sid;
+				seg_st = st;
+			}
+			seg_e = sid;
+		} else if (open) {
+			if (nseg < 4) {
+				seg[nseg].s = seg_s;
+				seg[nseg].e = seg_e;
+				seg[nseg].st = seg_st;
+				nseg++;
+			}
+			open = false;
+		}
+		if (sid == hi)
+			break;
+		if ((sid & 0xfff) == 0xfff)
+			cond_resched();
+	}
+	if (open && nseg < 4) {
+		seg[nseg].s = seg_s;
+		seg[nseg].e = seg_e;
+		seg[nseg].st = seg_st;
+		nseg++;
+	}
+	EL2T("T%02d scan %04x..%04x hits=%u segs=%u", g_id, lo, hi, hits, nseg);
+	{
+		int i;
+
+		for (i = 0; i < nfirst; i++)
+			EL2T("T%02d hit sid=%x st=%x", g_id, first_sid[i], first_st[i]);
+		for (i = 0; i < nseg; i++)
+			EL2T("T%02d seg %x..%x st=%x", g_id, seg[i].s, seg[i].e, seg[i].st);
 	}
 	__free_page(pg);
 }
 
-/* 022001: find a valid arg0 (handler returns 0x80 when arg0 invalid) */
-static u64 v_2201_find_a0(void)
-{
-	u64 a0;
-
-	for (a0 = 0; a0 < 0x40; a0++) {
-		struct xregs c;
-
-		do_smc(&c, 0x42002201ULL, 4, a0, 0, 0, 0, 0, 0);
-		if (c.x[0] != 0x80)
-			return a0;
-	}
-	return 0;
-}
-
-static void phaseV6(void)
+static void phaseW1(void)
 {
 	struct xregs c;
-	static const u64 a0s[12] = {
-		0, 1, 2, 3, 4, 0x10, 0x30, 0x34, 0x35, 0x36, 0xff, 0xffffffffULL
-	};
-	static const u64 a1oob[3] = { 1, 0x100, 0x4000 };
+	struct page *pg = NULL;
+	u64 *ctx;
+	u64 pa;
 	int i;
 
-	if (test_id && (test_id < 78 || test_id > 96))
+	if (test_id && (test_id < 1 || test_id > 9))
 		return;
-	for (i = 0; i < 12; i++) {
-		int id = 78 + i;
 
-		if (!want(id))
-			continue;
-		TEST_BEGIN(id);
-		state_paint(PH_PRE, g_id);
-		dsb(sy);
-		do_smc(&c, 0x42002201ULL, 4, a0s[i], 0, 0, 0, 0, 0);
-		v_log(&c, "2201 a1=0", a0s[i], 0, 0, 0);
+	if (want(1)) {
+		TEST_BEGIN(1);
+		do_smc(&c, 0x42000403ULL, 2, 0, 0, 0, 0, 0, 0);
+		EL2T("T%02d health -> x0=%llx x1=%llx", g_id,
+		     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
 		TEST_END(1);
 	}
-	for (i = 0; i < 3; i++) {
-		int id = 90 + i;
-		u64 a0;
-
-		if (!want(id))
-			continue;
-		TEST_BEGIN(id);
-		a0 = v_2201_find_a0();
-		EL2T("T%02d a0valid=%llx a1=%llx", g_id, a0, a1oob[i]);
-		state_paint(PH_PRE, g_id);
-		dsb(sy);
-		do_smc(&c, 0x42002201ULL, 4, a0, a1oob[i], 0, 0, 0, 0);
-		v_log(&c, "2201 oob", a0, a1oob[i], 0, 0);
+	if (want(2)) {
+		TEST_BEGIN(2);
+		hvc_0x6000(&c, 0x5100000000008001ULL, 0, 0, 0, 0, 0, 0, 0);
+		EL2T("T%02d HVC 6000 -> x0=%llx x1=%llx", g_id,
+		     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
 		TEST_END(1);
 	}
+	if (want(3)) { TEST_BEGIN(3); w_scan_sid(0x0000, 0x3fff); TEST_END(1); }
+	if (want(4)) { TEST_BEGIN(4); w_scan_sid(0x4000, 0x7fff); TEST_END(1); }
+	if (want(5)) { TEST_BEGIN(5); w_scan_sid(0x8000, 0xbfff); TEST_END(1); }
+	if (want(6)) { TEST_BEGIN(6); w_scan_sid(0xc000, 0xffff); TEST_END(1); }
+	if (want(7)) {
+		static const u64 keys[8] = {
+			0x15000000ULL, 0x3da0000ULL, 0x179a0000ULL, 0x151fe000ULL,
+			0x3de6000ULL, 0x179e8000ULL, 0xdeadbeefULL, 0xffffffffULL
+		};
+
+		TEST_BEGIN(7);
+		pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (pg) {
+			ctx = page_address(pg);
+			__builtin_memset(ctx, 0, PAGE_SIZE);
+			pa = virt_to_phys(ctx);
+			for (i = 0; i < 8; i++) {
+				do_smc(&c, 0x42001506ULL, 0x22200aULL, 0, keys[i], 0, pa, 0, 0);
+				EL2T("T%02d key=%llx -> x0=%llx x1=%llx", g_id,
+				     (unsigned long long)keys[i],
+				     (unsigned long long)c.x[0],
+				     (unsigned long long)c.x[1]);
+			}
+			__free_page(pg);
+			pg = NULL;
+		}
+		TEST_END(1);
+	}
+	if (want(8)) {
+		static const u32 sids[3] = { 0x540, 0x400, 0x7 };
+		struct page *pctx = NULL, *pst = NULL, *pcd = NULL;
+		u64 *ct, *stp, *cdp;
+		u64 hit_sid = ~0ULL;
+		int hit = -1;
+
+		TEST_BEGIN(8);
+		pctx = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		pst = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		pcd = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!pctx || !pst || !pcd) {
+			EL2T("T%02d alloc fail", g_id);
+			goto t8_end;
+		}
+		ct = page_address(pctx);
+		stp = page_address(pst);
+		cdp = page_address(pcd);
+		__builtin_memset(ct, 0, PAGE_SIZE);
+		__builtin_memset(stp, 0, PAGE_SIZE);
+		__builtin_memset(cdp, 0, PAGE_SIZE);
+		pa = virt_to_phys(ct);
+		for (i = 0; i < 3; i++) {
+			do_smc(&c, 0x42001506ULL, 0x22200aULL, 0, sids[i], 0, pa, 0, 0);
+			EL2T("T%02d chk sid=%x -> x0=%llx x1=%llx", g_id, sids[i],
+			     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
+			if (c.x[1] != 4 && hit < 0) {
+				hit = i;
+				hit_sid = sids[i];
+			}
+		}
+		if (hit >= 0) {
+			ct[0] = 0;
+			ct[1] = virt_to_phys(stp);
+			ct[2] = 0x40;
+			ct[3] = virt_to_phys(cdp);
+			ct[4] = 0x40;
+			ct[5] = 0;
+			ct[6] = 0;
+			state_paint(PH_PRE, g_id);
+			dsb(sy);
+			do_smc(&c, 0x42001506ULL, 0x22200aULL, 0, hit_sid, 0x1234,
+			       virt_to_phys(ct), 0, 0);
+			EL2T("T%02d attach sid=%llx -> x0=%llx x1=%llx x2=%llx x3=%llx", g_id,
+			     (unsigned long long)hit_sid, (unsigned long long)c.x[0],
+			     (unsigned long long)c.x[1], (unsigned long long)c.x[2],
+			     (unsigned long long)c.x[3]);
+			EL2T("T%02d ste=%llx,%llx cd=%llx,%llx", g_id,
+			     (unsigned long long)stp[0], (unsigned long long)stp[1],
+			     (unsigned long long)cdp[0], (unsigned long long)cdp[1]);
+		} else {
+			EL2T("T%02d no safe sid hit", g_id);
+		}
+t8_end:
+		if (pctx) __free_page(pctx);
+		if (pst) __free_page(pst);
+		if (pcd) __free_page(pcd);
+		TEST_END(1);
+	}
+	if (want(9)) {
+		struct page *pctx = NULL, *pst = NULL;
+		u64 *ct, *stp;
+		u64 pa2;
+		u32 sid;
+		int found = 0;
+
+		TEST_BEGIN(9);
+		pctx = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		pst = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!pctx || !pst) {
+			EL2T("T%02d alloc fail", g_id);
+			goto t9_end;
+		}
+		ct = page_address(pctx);
+		stp = page_address(pst);
+		__builtin_memset(ct, 0, PAGE_SIZE);
+		__builtin_memset(stp, 0, PAGE_SIZE);
+		pa = virt_to_phys(ct);
+		pa2 = virt_to_phys(stp);
+		for (sid = 0; sid <= 0x1fff; sid++) {
+			do_smc(&c, 0x42001506ULL, 0x22200aULL, 0, sid, 0, pa, 0, 0);
+			if (c.x[1] != 4) {
+				found = 1;
+				break;
+			}
+		}
+		if (found) {
+			EL2T("T%02d first sid=%x st=%llx", g_id, sid,
+			     (unsigned long long)c.x[1]);
+			ct[0] = 0;
+			ct[1] = 0x80000000ULL;
+			ct[2] = 0x40;
+			ct[3] = 0x80002000ULL;
+			ct[4] = 0x40;
+			state_paint(PH_PRE, g_id);
+			dsb(sy);
+			do_smc(&c, 0x42001506ULL, 0x22200aULL, 0, sid, 0x1234, pa, 0, 0);
+			EL2T("T%02d el2pa ste/cd -> x0=%llx x1=%llx", g_id,
+			     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
+			ct[1] = pa2;
+			ct[2] = 0x40;
+			ct[3] = 0x80002000ULL;
+			ct[4] = 0x40;
+			state_paint(PH_PRE, g_id);
+			dsb(sy);
+			do_smc(&c, 0x42001506ULL, 0x22200aULL, 0, sid, 0x1234, pa, 0, 0);
+			EL2T("T%02d ownste/el2cd -> x0=%llx x1=%llx", g_id,
+			     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
+		} else {
+			EL2T("T%02d no hit 0..1fff", g_id);
+		}
+t9_end:
+		if (pctx) __free_page(pctx);
+		if (pst) __free_page(pst);
+		TEST_END(1);
+	}
+}
+
+static void phaseW2(void)
+{
+	struct xregs c;
+	struct page *pg = NULL;
+	u64 *ctx;
+	u64 pa;
+
+	if (test_id && (test_id < 93 || test_id > 96))
+		return;
 	if (want(93)) {
 		TEST_BEGIN(93);
 		do_smc(&c, 0x42000403ULL, 2, 0, 0, 0, 0, 0, 0);
@@ -834,38 +626,46 @@ static void phaseV6(void)
 		     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
 		TEST_END(1);
 	}
+	if (!want(94) && !want(95) && !want(96))
+		return;
+	pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!pg) {
+		EL2T("T%02d alloc fail", g_id);
+		return;
+	}
+	ctx = page_address(pg);
+	__builtin_memset(ctx, 0, PAGE_SIZE);
+	pa = virt_to_phys(ctx);
 	if (want(94)) {
 		TEST_BEGIN(94);
-		state_paint(PH_PRE, g_id);
-		dsb(sy);
-		do_smc(&c, 0x42001907ULL, 2, 0, 0, 0, 0, 0, 0);
-		EL2T("T%02d 1907 0,0 -> x0=%llx x1=%llx", g_id,
-		     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
+		do_smc(&c, 0x42001506ULL, 0x22200aULL, 4, 0, 0, pa, 0, 0);
+		EL2T("T%02d op4 base=0 -> x0=%llx x1=%llx x2=%llx x3=%llx", g_id,
+		     (unsigned long long)c.x[0], (unsigned long long)c.x[1],
+		     (unsigned long long)c.x[2], (unsigned long long)c.x[3]);
 		TEST_END(1);
 	}
 	if (want(95)) {
 		TEST_BEGIN(95);
-		state_paint(PH_PRE, g_id);
-		dsb(sy);
-		do_smc(&c, 0x42001907ULL, 2, 1, 1, 0, 0, 0, 0);
-		EL2T("T%02d 1907 1,1 -> x0=%llx x1=%llx", g_id,
-		     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
+		do_smc(&c, 0x42001506ULL, 0x22200aULL, 4, 0x179a0000ULL, 0, pa, 0, 0);
+		EL2T("T%02d op4 base=179a0000 -> x0=%llx x1=%llx x2=%llx x3=%llx", g_id,
+		     (unsigned long long)c.x[0], (unsigned long long)c.x[1],
+		     (unsigned long long)c.x[2], (unsigned long long)c.x[3]);
 		TEST_END(1);
 	}
 	if (want(96)) {
 		TEST_BEGIN(96);
-		state_paint(PH_PRE, g_id);
-		dsb(sy);
-		do_smc(&c, 0x42001907ULL, 2, 0x100, 0x100, 0, 0, 0, 0);
-		EL2T("T%02d 1907 100,100 -> x0=%llx x1=%llx", g_id,
-		     (unsigned long long)c.x[0], (unsigned long long)c.x[1]);
+		do_smc(&c, 0x42001506ULL, 0x22200aULL, 4, 0x3da0000ULL, 0, pa, 0, 0);
+		EL2T("T%02d op4 base=3da0000 -> x0=%llx x1=%llx x2=%llx x3=%llx", g_id,
+		     (unsigned long long)c.x[0], (unsigned long long)c.x[1],
+		     (unsigned long long)c.x[2], (unsigned long long)c.x[3]);
 		TEST_END(1);
 	}
+	__free_page(pg);
 }
 
 static int __init el2test_init(void)
 {
-	EL2T("module load start (linux %u.%u.%u test_id=%d, set V)",
+	EL2T("module load start (linux %u.%u.%u test_id=%d, set W)",
 	     (LINUX_VERSION_CODE >> 16) & 0xff, (LINUX_VERSION_CODE >> 8) & 0xff,
 	     LINUX_VERSION_CODE & 0xff, test_id);
 	if (test_id < 0 || test_id > 96) {
@@ -873,12 +673,8 @@ static int __init el2test_init(void)
 		return -EINVAL;
 	}
 	state_init();
-	phaseV1();
-	phaseV2();
-	phaseV3();
-	phaseV4();
-	phaseV5();
-	phaseV6();
+	phaseW1();
+	phaseW2();
 	state_paint(PH_DONE, test_id);
 	EL2T("module load end (test_id=%d) rc=-EAGAIN", test_id);
 	return -EAGAIN;
@@ -894,4 +690,4 @@ module_init(el2test_init);
 module_exit(el2test_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("EL1->EL2 interface probe (set V: QHEE SMC handler probes)");
+MODULE_DESCRIPTION("EL1->EL2 interface probe (set W: 1506 SMMU paravirt attach ABI)");
