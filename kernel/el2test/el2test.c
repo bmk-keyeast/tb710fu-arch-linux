@@ -438,19 +438,28 @@ static noinline long probe_write8(u64 pa, u64 val)
 	unsigned long off = (unsigned long)(pa & 0xfff);
 	void *lin = __va(pa & PAGE_MASK);
 	void *va;
-	long r;
+	u64 v = val;
 
 	if (off > PAGE_SIZE - 8)
 		off = PAGE_SIZE - 8;
-	r = copy_to_kernel_nofault((u8 *)lin + off, &val, sizeof(val));
-	if (r == 0)
-		return 0;
+	pagefault_disable();
+	__put_kernel_nofault((u8 *)lin + off, &v, u64, lin_fault);
+	pagefault_enable();
+	return 0;
+lin_fault:
+	pagefault_enable();
 	va = ioremap(pa & PAGE_MASK, PAGE_SIZE);
 	if (!va)
 		return -ENOMEM;
-	r = copy_to_kernel_nofault((u8 *)va + off, &val, sizeof(val));
+	pagefault_disable();
+	__put_kernel_nofault((u8 *)va + off, &v, u64, map_fault);
+	pagefault_enable();
 	iounmap(va);
-	return r;
+	return 0;
+map_fault:
+	pagefault_enable();
+	iounmap(va);
+	return -EFAULT;
 }
 
 static u64 adir(struct assign_fx *f, struct xregs *c, u64 pa, u32 srcv, u32 dstv,
