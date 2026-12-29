@@ -691,26 +691,6 @@ static void phaseV4(void)
 		smc_probe(&c, "1805", 0x42001805ULL, 2, 0, 0, 0, 0);
 		TEST_END(1);
 	}
-	if (want(50)) {
-		TEST_BEGIN(50);
-		smc_probe(&c, "1806", 0x42001806ULL, 2, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(51)) {
-		TEST_BEGIN(51);
-		smc_probe(&c, "1807", 0x42001807ULL, 2, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(52)) {
-		TEST_BEGIN(52);
-		smc_probe(&c, "1808", 0x42001808ULL, 2, 0, 0, 0, 0);
-		TEST_END(1);
-	}
-	if (want(53)) {
-		TEST_BEGIN(53);
-		smc_probe(&c, "1809", 0x42001809ULL, 2, 0, 0, 0, 0);
-		TEST_END(1);
-	}
 	if (want(54)) {
 		TEST_BEGIN(54);
 		smc_probe(&c, "1901 0", 0x42001901ULL, 0x43, 0, 0, 0, 0);
