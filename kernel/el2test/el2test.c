@@ -25,7 +25,7 @@
  *                      (set W: 1506 SMMU paravirt attach ABI probes. T1 health,
  *                       T2 HVC, T3-T6 SID scan 0..0xffff (op0), T7 SMMU/TBU base
  *                       keys, T8 safe-SID attach, T9 EL2-PA mapping-check gate,
- *                       T93 final health, T94-T96 op4 ALL_S1_BYPASS 0/ubwcp/kgsl.)
+ *                       T93 final health, T94-T96 op4 ALL_S1_BYPASS ubwcp/kgsl/apps.)
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -336,9 +336,9 @@ static void dump(const char *what, struct xregs *c)
  * T9  first SID hit in 0..0x1fff: attach with EL2 PA (0x80000000/0x80002000)
  *     and owned-ste + EL2-cd (must fail mapping check before any SMMU write)
  * T93 final health + 2201(0,0) + HVC identify
- * T94 op4 (ALL_S1_BYPASS) arg1=0 (invalid SMMU base baseline)
- * T95 op4 arg1=0x179a0000 (ubwcp-smmu base)
- * T96 op4 arg1=0x3da0000  (kgsl-smmu base)   [last: may reprogram SMMU]
+ * T94 op4 (ALL_S1_BYPASS) arg1=0x179a0000 (ubwcp-smmu base)
+ * T95 op4 arg1=0x3da0000  (kgsl-smmu base)
+ * T96 op4 arg1=0x15000000 (apps-smmu base)   [last: may reprogram SMMU]
  */
 #include <linux/mm.h>
 #include <linux/slab.h>
@@ -638,24 +638,24 @@ static void phaseW2(void)
 	pa = virt_to_phys(ctx);
 	if (want(94)) {
 		TEST_BEGIN(94);
-		do_smc(&c, 0x42001506ULL, 0x22200aULL, 4, 0, 0, pa, 0, 0);
-		EL2T("T%02d op4 base=0 -> x0=%llx x1=%llx x2=%llx x3=%llx", g_id,
-		     (unsigned long long)c.x[0], (unsigned long long)c.x[1],
-		     (unsigned long long)c.x[2], (unsigned long long)c.x[3]);
-		TEST_END(1);
-	}
-	if (want(95)) {
-		TEST_BEGIN(95);
 		do_smc(&c, 0x42001506ULL, 0x22200aULL, 4, 0x179a0000ULL, 0, pa, 0, 0);
 		EL2T("T%02d op4 base=179a0000 -> x0=%llx x1=%llx x2=%llx x3=%llx", g_id,
 		     (unsigned long long)c.x[0], (unsigned long long)c.x[1],
 		     (unsigned long long)c.x[2], (unsigned long long)c.x[3]);
 		TEST_END(1);
 	}
-	if (want(96)) {
-		TEST_BEGIN(96);
+	if (want(95)) {
+		TEST_BEGIN(95);
 		do_smc(&c, 0x42001506ULL, 0x22200aULL, 4, 0x3da0000ULL, 0, pa, 0, 0);
 		EL2T("T%02d op4 base=3da0000 -> x0=%llx x1=%llx x2=%llx x3=%llx", g_id,
+		     (unsigned long long)c.x[0], (unsigned long long)c.x[1],
+		     (unsigned long long)c.x[2], (unsigned long long)c.x[3]);
+		TEST_END(1);
+	}
+	if (want(96)) {
+		TEST_BEGIN(96);
+		do_smc(&c, 0x42001506ULL, 0x22200aULL, 4, 0x15000000ULL, 0, pa, 0, 0);
+		EL2T("T%02d op4 base=15000000 -> x0=%llx x1=%llx x2=%llx x3=%llx", g_id,
 		     (unsigned long long)c.x[0], (unsigned long long)c.x[1],
 		     (unsigned long long)c.x[2], (unsigned long long)c.x[3]);
 		TEST_END(1);
