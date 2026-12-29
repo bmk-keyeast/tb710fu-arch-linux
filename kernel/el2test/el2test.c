@@ -22,13 +22,12 @@
  * test_id=0 (default): run all tests in one module load (original behaviour).
  * test_id=1..96      : run only that test; module init returns -EAGAIN at the end so the
  *                      module is auto-unloaded and the initramfs can insmod the next id.
- *                      (set Q: reserved-memory SG ownership/claim follow-up of set P.
- *                       T1 baseline, T2..12 single reserved SG + claim probe, T13..23
- *                       [mem0,X], T24..34 [mem0,X,mem1], T35..46 specials/follow-ups,
- *                       T47..56 reserved x dst 31/2a/3d, T57..62 claim sanity,
- *                       T63..66 TOCTOU, T67..72 concurrency (prealloc), T73..78 perm
- *                       variants, T79 ctx leak measure, T80..90 fast-SMC probes,
- *                       T91..96 fast EL2 PA probes (T96 known-hang last).)
+ *                      (set R: set Q without its two hanging tests (T42 size=0x2000,
+ *                       T44 4SG). Same map: T2..12 single reserved SG + claim, T13..23
+ *                       [mem0,X], T24..34 [mem0,X,mem1], T35..46 specials, T47..56
+ *                       reserved x dst, T57..62 sanity, T63..66 TOCTOU, T67..72 conc2,
+ *                       T73..78 perm, T79 leak measure, T80..90 fast SMC, T91..96 fast
+ *                       EL2 PA probes (T96 known-hang last).)
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -316,9 +315,9 @@ static void dump(const char *what, struct xregs *c)
                             EL2T("T%02d %s", g_id, (ok) ? "PASS" : "UNEXPECTED"); \
 	dsb(sy); } while (0)
 
-/* ============================ set Q tests ======================================= */
+/* ============================ set R tests ======================================= */
 /*
- * Set Q: follow-up of set P (see live/setP/analysis.md).
+ * Set R: set Q minus the two tests that hung in set Q (T42 sg size=0x2000, 4SG T44).
  * Set P found: 3SG [mem0, cpusys, mem1] -> x0=0 (mem0/mem1 moved), 2SG [mem0, cpusys] -> 0x19,
  * 2SG [mem0, trustui/oem] -> 0, all 2SG hyp/tz/cpusys -> 0x19, 3d is one-way.
  * Also concurrent 0c16 calls transiently return -12 (pool=2) and recover; and
@@ -712,9 +711,11 @@ static void phaseQ4(void)
 	if (want(42)) {
 		TEST_BEGIN(42); health("A");
 		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
-		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x2000;
-		acall(&c, &f, "1sg size=2000", 16, 4, 24);
+		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
+		*(u64 *)(f.sg + 16) = f.mempa[1]; *(u64 *)(f.sg + 24) = 0x1000;
+		acall(&c, &f, "2sg [m0,m1]", 32, 4, 24);
 		dir1(&f, &c, "probe 2d->3 p0", 0, 0x2d, 3, 7);
+		dir1(&f, &c, "probe 2d->3 p1", 1, 0x2d, 3, 7);
 		health("B"); TEST_END(1);
 	}
 	if (want(43)) {
@@ -733,14 +734,12 @@ static void phaseQ4(void)
 		TEST_BEGIN(44); health("A");
 		assign_reset(&f); *(u32 *)(f.src + 0) = 3; *(u32 *)(f.dst + 0) = 0x2d;
 		*(u64 *)(f.sg + 0) = f.mempa[0]; *(u64 *)(f.sg + 8) = 0x1000;
-		*(u64 *)(f.sg + 16) = 0x80e00000ULL; *(u64 *)(f.sg + 24) = 0x1000;
-		*(u64 *)(f.sg + 32) = f.mempa[1]; *(u64 *)(f.sg + 40) = 0x1000;
-		*(u64 *)(f.sg + 48) = f.mempa[2]; *(u64 *)(f.sg + 56) = 0x1000;
-		acall(&c, &f, "4sg [m0,cpusys,m1,m2]", 64, 4, 24);
+		*(u64 *)(f.sg + 16) = f.mempa[1]; *(u64 *)(f.sg + 24) = 0x1000;
+		*(u64 *)(f.sg + 32) = f.mempa[2]; *(u64 *)(f.sg + 40) = 0x1000;
+		acall(&c, &f, "3sg [m0,m1,m2]", 48, 4, 24);
 		dir1(&f, &c, "probe 2d->3 p0", 0, 0x2d, 3, 7);
 		dir1(&f, &c, "probe 2d->3 p1", 1, 0x2d, 3, 7);
 		dir1(&f, &c, "probe 2d->3 p2", 2, 0x2d, 3, 7);
-		claim(&f, &c, "claim 2d->3 cpusys", 0x80e00000ULL, 0x1000, 0x2d, 3);
 		health("B"); TEST_END(1);
 	}
 	if (want(45)) {
@@ -1248,7 +1247,7 @@ static void phaseQ9(void)
 
 static int __init el2test_init(void)
 {
-	EL2T("module load start (linux %u.%u.%u test_id=%d, set Q)",
+	EL2T("module load start (linux %u.%u.%u test_id=%d, set R)",
 	     (LINUX_VERSION_CODE >> 16) & 0xff, (LINUX_VERSION_CODE >> 8) & 0xff,
 	     LINUX_VERSION_CODE & 0xff, test_id);
 	if (test_id < 0 || test_id > 96) {
@@ -1280,4 +1279,4 @@ module_init(el2test_init);
 module_exit(el2test_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("EL1->EL2 interface probe (set Q: reserved-memory SG ownership/claim probes, conc2, leak+fast SMC)");
+MODULE_DESCRIPTION("EL1->EL2 interface probe (set R: reserved-memory SG ownership/claim, multi-dst, races, leak+fast SMC)");
